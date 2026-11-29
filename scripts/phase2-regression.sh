@@ -18,11 +18,21 @@ pass "Phase 1 baseline regression passed"
 
 # 2. Verify local multimodal binaries and configured model files (without printing secrets)
 node - <<'NODE' || exit 1
-require('dotenv').config();
+const offline = process.env.BUBU_REGRESSION_OFFLINE === '1';
+if (!offline) require('dotenv').config();
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const { loadConfig } = require('./src/config/env');
-const config = loadConfig();
+const config = offline
+  ? loadConfig({
+      ...process.env,
+      NODE_ENV: 'test',
+      OWNER_JID: process.env.OWNER_JID || '628000000000@c.us',
+      WAHA_BASE_URL: process.env.WAHA_BASE_URL || 'http://127.0.0.1:3000',
+      WAHA_SESSION: process.env.WAHA_SESSION || 'offline-test',
+      SUMOPOD_API_KEY: process.env.SUMOPOD_API_KEY || 'offline-test-key'
+    })
+  : loadConfig();
 
 const checkBin = (bin, args = ['--version']) => {
   const res = spawnSync(bin, args, { encoding: 'utf8', timeout: 10000 });
@@ -48,13 +58,21 @@ const modelChecks = [
   ['WHISPER_VAD_MODEL_PATH', config.media.whisperVadModelPath],
   ['PIPER_MODEL_PATH', config.media.piperModelPath]
 ];
+let missingModels = 0;
 for (const [label, filePath] of modelChecks) {
   if (!filePath || !fs.existsSync(filePath)) {
+    if (offline) {
+      missingModels += 1;
+      console.warn(`[WARN] Skipping host media model check in offline mode: ${label} (${filePath})`);
+      continue;
+    }
     console.error(`[FAIL] Missing configured media model file for ${label}`);
     process.exit(1);
   }
 }
-console.log('[PASS] Whisper, Silero VAD, and Piper model files verified on disk');
+if (missingModels === 0) {
+  console.log('[PASS] Whisper, Silero VAD, and Piper model files verified on disk');
+}
 console.log(`[INFO] Vision enabled=${config.media.visionEnabled}; model=${config.sumopod.models.vision.id}; maxBytes=${config.media.maxVisionBytes}; maxDim=${config.media.maxVisionDimension}`);
 NODE
 

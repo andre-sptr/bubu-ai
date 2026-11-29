@@ -225,7 +225,7 @@ npm run test:contracts
 cd web && npx tsc --noEmit && npm run build
 bash scripts/deploy-web.sh
 
-# 6. Jalankan gate regresi Phase 1–7 di VPS
+# 6. Jalankan gate regresi Phase 1–7 di VPS (atau mode sandbox/CI tanpa .env produksi)
 npm run test:phase1
 npm run test:phase2
 npm run test:phase3
@@ -233,6 +233,8 @@ npm run test:phase4
 npm run test:phase5
 npm run test:phase6
 npm run test:phase7
+# Di sandbox/CI tanpa .env produksi & model /opt/*:
+BUBU_REGRESSION_OFFLINE=1 npm run test:phase7
 
 # 7. Restart layanan melalui PM2 & cek kesehatan
 pm2 restart bubu

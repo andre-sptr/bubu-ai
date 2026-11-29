@@ -18,10 +18,20 @@ pass "Phase 1 + Phase 2 baseline regression passed"
 
 # 2. Verify Phase 3 document OCR & PDF rendering binaries and settings
 node - <<'NODE' || exit 1
-require('dotenv').config();
+const offline = process.env.BUBU_REGRESSION_OFFLINE === '1';
+if (!offline) require('dotenv').config();
 const { spawnSync } = require('node:child_process');
 const { loadConfig } = require('./src/config/env');
-const config = loadConfig();
+const config = offline
+  ? loadConfig({
+      ...process.env,
+      NODE_ENV: 'test',
+      OWNER_JID: process.env.OWNER_JID || '628000000000@c.us',
+      WAHA_BASE_URL: process.env.WAHA_BASE_URL || 'http://127.0.0.1:3000',
+      WAHA_SESSION: process.env.WAHA_SESSION || 'offline-test',
+      SUMOPOD_API_KEY: process.env.SUMOPOD_API_KEY || 'offline-test-key'
+    })
+  : loadConfig();
 
 const checkBin = (bin, args = ['--version']) => {
   const res = spawnSync(bin, args, { encoding: 'utf8', timeout: 10000 });
