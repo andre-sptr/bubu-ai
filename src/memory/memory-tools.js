@@ -301,7 +301,7 @@ function createMemoryTools({ db, memoryService }) {
     },
     {
       name: 'create_project',
-      description: 'Create a named project in the current workspace to organize related memories and ongoing work.',
+      description: 'Create a named project in the current workspace to organize related memories and ongoing work. This automatically stores the initial active-project memory, so do not call remember_fact again just to restate the same project creation.',
       scopes: ['personal', 'group'],
       group: 'memory',
       schema: z.object({

@@ -459,3 +459,108 @@ test('WahaClient Stage 1 Phase 4 outbound methods hit expected routes/payloads a
     client.close();
   }
 });
+
+test('WahaClient Phase 7 methods hit expected WAHA GOWS endpoints, support linkPreview/presence, and guard sendEvent/pin/call/restart retries', async () => {
+  const requests = [];
+  const client = new WahaClient({
+    baseUrl: 'http://127.0.0.1:3000',
+    session: 'Bubu',
+    retryBaseDelayMs: 0,
+    axiosInstance: {
+      request: async (cfg) => {
+        requests.push(cfg);
+        return { data: { ok: true, id: `r-${requests.length}` } };
+      }
+    }
+  });
+
+  try {
+    await client.sendText('Links', '6281@c.us', { linkPreview: false, linkPreviewHighQuality: true });
+    await client.setPresence('6281@c.us', 'recording');
+    assert.throws(() => client.setPresence('6281@c.us', 'dancing'), /Unsupported WAHA presence/);
+    await client.getChatMessageById('123@g.us', 'msg/1', { downloadMedia: true });
+    await client.getChatsOverview({ limit: 15, offset: 5, ids: ['6281@c.us'] });
+    await client.getGroups({ limit: 25, exclude: 'participants' });
+    await client.getContactsAll({ limit: 40, offset: 0 });
+    await client.sendEvent('123@g.us', {
+      name: 'Sprint Sync',
+      description: 'Agenda',
+      startTime: 1800000000,
+      endTime: 1800003600,
+      locationName: 'Meet',
+      extraGuestsAllowed: true,
+      replyTo: 'm0'
+    });
+    await client.pinMessage('123@g.us', 'msg/1', 86400);
+    await client.unpinMessage('123@g.us', 'msg/1');
+    await client.rejectCall('6282@c.us', 'CALL-1');
+    await client.restartSession();
+
+    assert.deepEqual(requests[0].data, {
+      session: 'Bubu', chatId: '6281@c.us', text: 'Links', linkPreview: false, linkPreviewHighQuality: true
+    });
+    assert.equal(requests[1].url, '/api/Bubu/presence');
+    assert.deepEqual(requests[1].data, { chatId: '6281@c.us', presence: 'recording' });
+    assert.equal(requests[2].url, '/api/Bubu/chats/123%40g.us/messages/msg%2F1');
+    assert.deepEqual(requests[2].params, { downloadMedia: true });
+    assert.equal(requests[3].url, '/api/Bubu/chats/overview');
+    assert.deepEqual(requests[3].params, { limit: 15, offset: 5, ids: ['6281@c.us'] });
+    assert.equal(requests[4].url, '/api/Bubu/groups');
+    assert.deepEqual(requests[4].params, { limit: 25, offset: 0, exclude: 'participants' });
+    assert.equal(requests[5].url, '/api/contacts/all');
+    assert.deepEqual(requests[5].params, { session: 'Bubu', limit: 40, offset: 0 });
+    assert.equal(requests[6].url, '/api/Bubu/events');
+    assert.deepEqual(requests[6].data, {
+      chatId: '123@g.us',
+      reply_to: 'm0',
+      event: {
+        name: 'Sprint Sync',
+        description: 'Agenda',
+        startTime: 1800000000,
+        endTime: 1800003600,
+        location: { name: 'Meet' },
+        extraGuestsAllowed: true
+      }
+    });
+    assert.equal(requests[7].url, '/api/Bubu/chats/123%40g.us/messages/msg%2F1/pin');
+    assert.deepEqual(requests[7].data, { duration: 86400 });
+    assert.equal(requests[8].url, '/api/Bubu/chats/123%40g.us/messages/msg%2F1/unpin');
+    assert.equal(requests[9].url, '/api/Bubu/calls/reject');
+    assert.deepEqual(requests[9].data, { from: '6282@c.us', id: 'CALL-1' });
+    assert.equal(requests[10].url, '/api/sessions/Bubu/restart');
+
+    // createPresenceKeepalive sends recording then paused
+    const presenceLog = [];
+    client.setPresence = async (chatId, presence) => { presenceLog.push([chatId, presence]); };
+    const keepalive = client.createPresenceKeepalive('6281@c.us', 'recording', { intervalMs: 25 });
+    await keepalive.start();
+    await new Promise((resolve) => setTimeout(resolve, 65));
+    await keepalive.stop();
+    assert.ok(presenceLog.filter(([, p]) => p === 'recording').length >= 2);
+    assert.deepEqual(presenceLog[presenceLog.length - 1], ['6281@c.us', 'paused']);
+
+    // Mutations must never auto-retry on 503
+    let errCalls = 0;
+    client.http = {
+      request: async () => {
+        errCalls++;
+        const err = new Error('503');
+        err.response = { status: 503 };
+        throw err;
+      }
+    };
+    for (const op of [
+      () => client.sendEvent('6281@c.us', { name: 'Ev', startTime: 1800000000 }),
+      () => client.pinMessage('6281@c.us', 'm1', 86400),
+      () => client.unpinMessage('6281@c.us', 'm1'),
+      () => client.rejectCall('6281@c.us', 'c1'),
+      () => client.restartSession()
+    ]) {
+      const before = errCalls;
+      await assert.rejects(op, (err) => err.status === 503);
+      assert.equal(errCalls - before, 1);
+    }
+  } finally {
+    client.close();
+  }
+});

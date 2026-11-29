@@ -87,6 +87,8 @@ function messageIdOf(response) {
     null;
 }
 
+const ALLOWED_PIN_DURATIONS = new Set([86400, 604800, 2592000]);
+
 class ResponseHandler {
   constructor({ waha, mediaService = null, config = null, logger = null, dnsLookup = null } = {}) {
     if (!waha) throw new Error('ResponseHandler requires a WAHA client.');
@@ -421,6 +423,85 @@ class ResponseHandler {
     });
   }
 
+  async sendEvent(chatId, {
+    name,
+    description = '',
+    startTime,
+    endTime = null,
+    locationName = '',
+    extraGuestsAllowed = false,
+    replyTo
+  } = {}) {
+    if (!chatId) throw new Error('A target chatId is required for event delivery.');
+    if (typeof this.waha.sendEvent !== 'function') {
+      throw new Error('The configured WAHA client does not support event delivery.');
+    }
+    const formattedName = formatWhatsAppText(name) || String(name ?? '').trim();
+    if (!formattedName) throw new Error('An event name is required.');
+    const startSec = Number(startTime);
+    if (!Number.isFinite(startSec) || startSec <= 0) {
+      throw new Error('A valid positive startTime (Unix seconds) is required for event delivery.');
+    }
+    const cleanEnd = endTime !== null && endTime !== undefined ? Number(endTime) : null;
+    if (cleanEnd !== null && (!Number.isFinite(cleanEnd) || cleanEnd <= startSec)) {
+      throw new Error('Event endTime must be greater than startTime.');
+    }
+    const formattedDescription = description ? formatWhatsAppText(description) : '';
+    const formattedLocation = locationName ? (formatWhatsAppText(locationName) || String(locationName).trim()) : '';
+    const payload = {
+      name: formattedName,
+      description: formattedDescription,
+      startTime: Math.trunc(startSec),
+      endTime: cleanEnd !== null ? Math.trunc(cleanEnd) : null,
+      locationName: formattedLocation,
+      extraGuestsAllowed: Boolean(extraGuestsAllowed),
+      ...(replyTo ? { replyTo } : {})
+    };
+    return this._deliver({
+      type: 'event',
+      chatId,
+      meta: { name: formattedName, startTime: payload.startTime },
+      sendFn: () => this.waha.sendEvent(chatId, payload),
+      errorMessage: 'WhatsApp event delivery could not be confirmed.'
+    });
+  }
+
+  async pinMessage(chatId, messageId, duration = 604800) {
+    if (!chatId || !messageId) {
+      throw new Error('A target chatId and messageId are required to pin a message.');
+    }
+    if (typeof this.waha.pinMessage !== 'function') {
+      throw new Error('The configured WAHA client does not support pinning messages.');
+    }
+    const sec = Number(duration);
+    if (!ALLOWED_PIN_DURATIONS.has(sec)) {
+      throw new Error('Pin duration must be 86400 (24h), 604800 (7d), or 2592000 (30d) seconds.');
+    }
+    return this._deliver({
+      type: 'pin',
+      chatId,
+      meta: { targetMessageId: messageId, duration: sec },
+      sendFn: () => this.waha.pinMessage(chatId, messageId, sec),
+      errorMessage: 'WhatsApp message pin could not be confirmed.'
+    });
+  }
+
+  async unpinMessage(chatId, messageId) {
+    if (!chatId || !messageId) {
+      throw new Error('A target chatId and messageId are required to unpin a message.');
+    }
+    if (typeof this.waha.unpinMessage !== 'function') {
+      throw new Error('The configured WAHA client does not support unpinning messages.');
+    }
+    return this._deliver({
+      type: 'unpin',
+      chatId,
+      meta: { targetMessageId: messageId },
+      sendFn: () => this.waha.unpinMessage(chatId, messageId),
+      errorMessage: 'WhatsApp message unpin could not be confirmed.'
+    });
+  }
+
   async sendAssistantResponse(text, chatId, mode = 'text', options = {}) {
     const normalizedMode = ['text', 'voice', 'both'].includes(mode) ? mode : 'text';
     const textOptions = {};
@@ -442,6 +523,12 @@ class ResponseHandler {
     if (options?.maxChunkChars !== undefined) {
       textOptions.maxChunkChars = options.maxChunkChars;
     }
+    if (typeof options?.linkPreview === 'boolean') {
+      textOptions.linkPreview = options.linkPreview;
+    }
+    if (typeof options?.linkPreviewHighQuality === 'boolean') {
+      textOptions.linkPreviewHighQuality = options.linkPreviewHighQuality;
+    }
     const hasTextOptions = Object.keys(textOptions).length > 0;
     const hasVoiceOptions = Object.keys(voiceOptions).length > 0;
 
@@ -457,14 +544,33 @@ class ResponseHandler {
       throw new Error('Voice response is enabled but the media/TTS service is unavailable or not configured.');
     }
 
+    let recordingPresence = null;
+    if (typeof this.waha?.createPresenceKeepalive === 'function') {
+      recordingPresence = this.waha.createPresenceKeepalive(chatId, 'recording', {
+        intervalMs: this.config?.waha?.typingKeepaliveMs,
+        logger: this.logger
+      });
+    }
+
     let audio;
     try {
+      if (recordingPresence) {
+        await recordingPresence.start().catch(() => {});
+      } else if (typeof this.waha?.setPresence === 'function') {
+        await this.waha.setPresence(chatId, 'recording').catch(() => {});
+      }
       audio = await this.mediaService.createVoiceReply(String(text ?? ''));
     } catch (cause) {
       throw new ResponseDeliveryError(
         `Voice generation failed; no text fallback was sent: ${cause.message}`,
         { type: 'voice_generation', chatId, cause, deliveryStatus: 'failed' }
       );
+    } finally {
+      if (recordingPresence) {
+        await recordingPresence.stop().catch(() => {});
+      } else if (typeof this.waha?.setPresence === 'function') {
+        await this.waha.setPresence(chatId, 'paused').catch(() => {});
+      }
     }
 
     if (normalizedMode === 'voice') {
@@ -576,6 +682,26 @@ class ResponseHandler {
       case 'forward': {
         const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
         return this.forwardMessage(chatId, messageId ?? opts.messageId);
+      }
+      case 'event': {
+        const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+        return this.sendEvent(chatId, {
+          name: name ?? opts.name,
+          description: description ?? opts.description,
+          startTime: opts.startTime,
+          endTime: opts.endTime,
+          locationName: opts.locationName,
+          extraGuestsAllowed: opts.extraGuestsAllowed,
+          replyTo: replyTo ?? opts.replyTo
+        });
+      }
+      case 'pin': {
+        const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+        return this.pinMessage(chatId, messageId ?? opts.messageId, opts.duration ?? 604800);
+      }
+      case 'unpin': {
+        const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+        return this.unpinMessage(chatId, messageId ?? opts.messageId);
       }
       default:
         throw new Error(`Unsupported response type: ${type}`);

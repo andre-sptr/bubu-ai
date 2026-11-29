@@ -130,3 +130,67 @@ test('WahaSessionMonitor syncFromWaha populates status and identity, falls back 
   assert.equal(res4.snapshot.status, 'STARTING');
   assert.equal(logs.length, 2);
 });
+
+test('Phase 7: WahaSessionMonitor evaluates degraded grace period, bounded auto-restart (skipping SCAN_QR_CODE), and recovery alerts', async () => {
+  const alerts = [];
+  let restartCalls = 0;
+  const monitor = new WahaSessionMonitor({ session: 'Bubu', status: 'WORKING' });
+  const waha = { restartSession: async () => { restartCalls++; } };
+  const httpClient = { post: async (url, body, opts) => { alerts.push({ url, body, opts }); return { status: 200 }; } };
+  const alertConfig = {
+    alertWebhookUrl: 'http://127.0.0.1:5678/webhook/waha-alert',
+    alertWebhookSecret: 'hook-sec',
+    degradedGraceMs: 60000,
+    autoRestartEnabled: true,
+    autoRestartMaxAttempts: 2,
+    autoRestartCooldownMs: 30000
+  };
+  const logger = { warn: () => {} };
+
+  const t0 = Date.parse('2026-11-27T10:00:00.000Z');
+  monitor.update({ status: 'FAILED' });
+  monitor.degradedSince = new Date(t0).toISOString();
+
+  // Inside grace period -> no restart or alert yet
+  const grace = await monitor.evaluateHealthAndRecover({ waha, alertConfig, httpClient, logger, nowMs: t0 + 30000 });
+  assert.equal(grace.action, 'grace_period');
+  assert.equal(restartCalls, 0);
+  assert.equal(alerts.length, 0);
+
+  // Past grace period -> restart attempt 1 + degraded alert sent once
+  const firstHit = await monitor.evaluateHealthAndRecover({ waha, alertConfig, httpClient, logger, nowMs: t0 + 70000 });
+  assert.equal(firstHit.restarted, true);
+  assert.equal(firstHit.alertSent, true);
+  assert.equal(restartCalls, 1);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].body.event, 'waha_session_degraded');
+  assert.equal(alerts[0].opts.headers['X-Alert-Secret'], 'hook-sec');
+
+  // Inside cooldown -> no duplicate restart or duplicate alert
+  const inCooldown = await monitor.evaluateHealthAndRecover({ waha, alertConfig, httpClient, logger, nowMs: t0 + 80000 });
+  assert.equal(inCooldown.restarted, false);
+  assert.equal(inCooldown.alertSent, false);
+  assert.equal(restartCalls, 1);
+  assert.equal(alerts.length, 1);
+
+  // Past cooldown -> attempt 2, then capped at maxAttempts=2
+  await monitor.evaluateHealthAndRecover({ waha, alertConfig, httpClient, logger, nowMs: t0 + 110000 });
+  assert.equal(restartCalls, 2);
+  await monitor.evaluateHealthAndRecover({ waha, alertConfig, httpClient, logger, nowMs: t0 + 150000 });
+  assert.equal(restartCalls, 2);
+
+  // SCAN_QR_CODE never auto-restarts
+  const qrMonitor = new WahaSessionMonitor({ session: 'Bubu', status: 'SCAN_QR_CODE' });
+  qrMonitor.degradedSince = new Date(t0).toISOString();
+  const qrRes = await qrMonitor.evaluateHealthAndRecover({ waha, alertConfig, httpClient, logger, nowMs: t0 + 70000 });
+  assert.equal(qrRes.restarted, false);
+  assert.equal(restartCalls, 2);
+
+  // Recovery emits waha_session_recovered and resets counters
+  monitor.update({ status: 'WORKING' });
+  const rec = await monitor.evaluateHealthAndRecover({ waha, alertConfig, httpClient, logger, nowMs: t0 + 200000 });
+  assert.equal(rec.action, 'recovered_alert');
+  assert.equal(alerts[2].body.event, 'waha_session_recovered');
+  assert.equal(monitor.restartAttempts, 0);
+  assert.equal(monitor.degradedSince, null);
+});

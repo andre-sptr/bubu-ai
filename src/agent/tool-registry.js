@@ -5,6 +5,8 @@ const { createWebTools } = require('../web/web-tools');
 const { createDocumentTools } = require('../documents/document-tools');
 const { createWahaTools } = require('../channels/waha/waha-tools');
 const { createPollTools } = require('../channels/waha/poll-tools');
+const { createDiscoveryTools } = require('../channels/waha/discovery-tools');
+const { createEventTools } = require('../channels/waha/event-tools');
 const { createSystemTools } = require('./system-tools');
 
 const ALL_TOOL_GROUPS = Object.freeze(['memory', 'productivity', 'web', 'documents', 'waha', 'system']);
@@ -22,7 +24,7 @@ const GROUP_PATTERNS = Object.freeze({
   productivity: /\b(task|tugas|todo|to-do|kerjaan|daftar tugas|selesai|selesaikan|deadline|reminder|ingatkan|pengingat|jadwal|batal|batalkan)\b/i,
   web: /\b(cari|carikan|search|google|internet|web|berita|terbaru|hari ini|harga|kurs|cuaca|riset|research|jurnal|artikel|link|url|situs|website|buka halaman|cek info|instagram|ig|tiktok|youtube|youtu\.be|vimeo|twitter|x\.com|threads|facebook|fb|linkedin|reddit|github)\b|https?:\/\//i,
   documents: /\b(dokumen|document|file|berkas|pdf|docx|word|xlsx|excel|spreadsheet|csv|tabel|sheet|laporan|proposal|invoice|quotation|surat|sop|notulen|memo|bandingkan|compare|halaman|page|lampiran|attachment|template)\b/i,
-  waha: /\b(kirim|kirimkan|send|pesan|chat|whatsapp|wa|poll|polling|voting|vote|lokasi|location|maps|koordinat|kontak|vcard|kartu nama|reaksi|react|emoji|preview|tautan|edit pesan|hapus pesan|ubah pesan|tarik pesan|info grup|anggota grup|peserta|admin grup|cek nomor|nomor wa|sesi waha|status waha|pesan terakhir)\b/i,
+  waha: /\b(kirim|kirimkan|send|forward|teruskan|kirim pesan|balas pesan|baca pesan|daftar pesan|pesan terakhir|edit pesan|hapus pesan|ubah pesan|tarik pesan|cari chat|daftar chat|isi chat|chat terakhir|whatsapp|wa|poll|polling|voting|vote|lokasi|location|maps|koordinat|kontak|vcard|kartu nama|reaksi|react|emoji|preview|tautan|info grup|anggota grup|peserta|admin grup|cek nomor|nomor wa|sesi waha|status waha|daftar grup|cari kontak|kontak wa|acara|event|rapat|meeting|undangan|rsvp|hadir|pin|sematkan|unpin|lepas pin)\b/i,
   system: /\b(token|sumopod|biaya|cost|usage|pemakaian|penggunaan|kuota|quota|latency|latensi|model aktif|model apa|queue|antrean|status sistem|kesehatan bubu|bubu usage|rupiah|idr)\b/i
 });
 
@@ -33,6 +35,9 @@ function selectToolGroups({
   hasAttachment = false,
   hasRecentDocuments = false,
   hasQuote = false,
+  hasQuotedDocument = false,
+  hasLocation = false,
+  hasContacts = false,
   hasPendingApprovals = false,
   enabledGroups = null
 } = {}) {
@@ -41,34 +46,48 @@ function selectToolGroups({
     task === 'greeting' &&
     !hasAttachment &&
     !hasQuote &&
+    !hasLocation &&
+    !hasContacts &&
     !hasPendingApprovals &&
     manualGroups.size === 0
   ) {
     return { isGreetingFastPath: true, groups: new Set(), includeCore: false };
   }
 
-  const s = [text, quoteText].filter((part) => String(part || '').trim()).join('\n');
+  // Never feed untrusted quoteText into general keyword routing.
+  const s = String(text || '').trim();
+  const quoteHasUrl = /https?:\/\//i.test(String(quoteText || ''));
   const groups = new Set(manualGroups);
-  if (GROUP_PATTERNS.memory.test(s)) groups.add('memory');
-  if (GROUP_PATTERNS.productivity.test(s)) groups.add('productivity');
+  if (hasContacts || hasLocation || GROUP_PATTERNS.memory.test(s)) groups.add('memory');
+  const hasPollOrEventCue = /\b(poll|polling|voting|vote|undangan|acara|event)\b/i.test(s);
+  const productivityText = hasPollOrEventCue ? s.replace(/\bjadwal\b/gi, ' ') : s;
+  if (GROUP_PATTERNS.productivity.test(productivityText)) groups.add('productivity');
+  const webText = s.replace(
+    /\b(?:cari|carikan)\s+(?:kontak|nomor|chat|grup|memori|catatan|dokumen|file|berkas|task|tugas|reminder|pengingat|acara|event|poll|polling)\b/gi,
+    ' '
+  );
   if (
     task === 'simple_question' ||
     task === 'reasoning' ||
     task === 'agent' ||
     /https?:\/\//i.test(s) ||
-    GROUP_PATTERNS.web.test(s)
+    quoteHasUrl ||
+    GROUP_PATTERNS.web.test(webText)
   ) {
     groups.add('web');
   }
   if (
     hasAttachment ||
-    hasQuote ||
+    hasQuotedDocument ||
     GROUP_PATTERNS.documents.test(s) ||
-    (hasRecentDocuments && /\b(tadi|itu|tersebut|ringkas|rangkum|jelaskan|analisis|buatkan|cek)\b/i.test(s))
+    (hasRecentDocuments &&
+      !GROUP_PATTERNS.waha.test(s) &&
+      !GROUP_PATTERNS.system.test(s) &&
+      /\b(dokumen|file|berkas|pdf|docx|xlsx|sheet|tabel|tadi|itu|tersebut|ringkas(?:an)?|rangkum(?:an)?|bandingkan)\b/i.test(s))
   ) {
     groups.add('documents');
   }
-  if (hasPendingApprovals || GROUP_PATTERNS.waha.test(s)) {
+  if (hasPendingApprovals || hasLocation || hasContacts || GROUP_PATTERNS.waha.test(s)) {
     groups.add('waha');
   }
   if (GROUP_PATTERNS.system.test(s)) {
@@ -194,6 +213,8 @@ function registerAllTools({
     ...createDocumentTools({ db, documentService, approvalManager, waha, responseHandler }),
     ...createWahaTools({ waha, responseHandler, approvalManager, sessionMonitor, db }),
     ...createPollTools({ db }),
+    ...createDiscoveryTools({ waha }),
+    ...createEventTools({ waha, responseHandler, approvalManager, db, config }),
     ...createSystemTools({ db, config, worker, sessionMonitor })
   ];
   for (const tool of domainTools) {

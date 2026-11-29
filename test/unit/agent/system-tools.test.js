@@ -77,6 +77,10 @@ test('get_bubu_usage_summary enforces personal scope and returns safe runtime te
   assert.equal(clampedMax.telemetry.totalCalls, 24);
   assert.equal(clampedMax.activeModels.fast, 'deepseek-flash');
   assert.equal(clampedMax.activeModels.vision, 'deepseek-flash');
+  assert.deepEqual(clampedMax.activeModelsByModel, {
+    'deepseek-flash': ['fast', 'vision'],
+    'deepseek-v4-pro': ['balanced', 'reasoning', 'coding', 'summary']
+  });
   assert.equal(clampedMax.queue.pendingCount, 0);
   assert.equal(clampedMax.queue.activeCount, 1);
   assert.equal(clampedMax.session.status, 'WORKING');

@@ -5,6 +5,8 @@ const MODEL_RATES_PER_1M = Object.freeze({
   sonnet: Object.freeze({ in: 3.00, out: 15.00 }),
   opus: Object.freeze({ in: 15.00, out: 75.00 }),
   gemini: Object.freeze({ in: 1.25, out: 10.00 }),
+  geminiFlashLite: Object.freeze({ in: 0.10, out: 0.40 }),
+  geminiFlash: Object.freeze({ in: 0.30, out: 2.50 }),
   deepseekPro: Object.freeze({ in: 1.32, out: 3.96 }),
   deepseekFlash: Object.freeze({ in: 0.30, out: 1.20 }),
   gpt54Nano: Object.freeze({ in: 0.15, out: 0.60 }),
@@ -28,6 +30,8 @@ function getModelRates(modelId = '', tier = '') {
   if (id.includes('haiku')) return MODEL_RATES_PER_1M.haiku;
   if (id.includes('opus')) return MODEL_RATES_PER_1M.opus;
   if (id.includes('sonnet')) return MODEL_RATES_PER_1M.sonnet;
+  if (id.includes('gemini') && id.includes('flash-lite')) return MODEL_RATES_PER_1M.geminiFlashLite;
+  if (id.includes('gemini') && id.includes('flash')) return MODEL_RATES_PER_1M.geminiFlash;
   if (id.includes('gemini')) return MODEL_RATES_PER_1M.gemini;
   const tierKey = String(tier || '').toLowerCase();
   return MODEL_RATES_PER_1M[tierKey] || MODEL_RATES_PER_1M.balanced;

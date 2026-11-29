@@ -1,16 +1,191 @@
+const { extractBareMessageId } = require('../../channels/waha/normalizer');
+
+function parseWaMessageIdsJson(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map((id) => String(id || '').trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rowMatchesWaMessageId(row, cleanId, bareId) {
+  if (!row) return false;
+  const primary = String(row.wa_message_id || row.message_id || '').trim();
+  if (primary) {
+    if (primary === cleanId || (bareId && (primary === bareId || extractBareMessageId(primary) === bareId))) {
+      return true;
+    }
+  }
+  const list = parseWaMessageIdsJson(row.wa_message_ids_json);
+  return list.some((entry) => entry === cleanId || (bareId && (entry === bareId || extractBareMessageId(entry) === bareId)));
+}
+
 const chatRepository = {
-  addMessage({ chatId, scope, role, senderId = null, content, eventId = null, waMessageId = null }) {
-    const result = this.db.prepare(`INSERT OR IGNORE INTO messages(chat_id,scope,role,sender_id,content,event_id,wa_message_id,created_at)
-      VALUES(?,?,?,?,?,?,?,?)`).run(chatId, scope, role, senderId, content, eventId, waMessageId, new Date().toISOString());
+  addMessage({ chatId, scope, role, senderId = null, content, eventId = null, waMessageId = null, waMessageIds = null }) {
+    const cleanIds = Array.isArray(waMessageIds)
+      ? [...new Set(waMessageIds.map((id) => String(id || '').trim()).filter(Boolean))]
+      : [];
+    const primaryWaId = String(waMessageId || cleanIds[0] || '').trim() || null;
+    const idsJson = cleanIds.length > 0 ? JSON.stringify(cleanIds) : null;
+    const result = this.db.prepare(`INSERT OR IGNORE INTO messages(chat_id,scope,role,sender_id,content,event_id,wa_message_id,wa_message_ids_json,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(chatId, scope, role, senderId, content, eventId, primaryWaId, idsJson, new Date().toISOString());
     return result.changes === 1;
   },
 
   isBotOutboundMessage(chatId, waMessageId) {
     const id = String(waMessageId || '').trim();
     if (!chatId || !id) return false;
-    return Boolean(
-      this.db.prepare("SELECT 1 FROM messages WHERE chat_id=? AND role='assistant' AND wa_message_id=? LIMIT 1").get(chatId, id)
+    const exact = this.db.prepare(
+      "SELECT 1 FROM messages WHERE chat_id=? AND role='assistant' AND wa_message_id=? LIMIT 1"
+    ).get(chatId, id);
+    if (exact) return true;
+    const bare = extractBareMessageId(id);
+    const recentRows = this.db.prepare(
+      "SELECT wa_message_id, wa_message_ids_json FROM messages WHERE chat_id=? AND role='assistant' AND (wa_message_id IS NOT NULL OR wa_message_ids_json IS NOT NULL) ORDER BY id DESC LIMIT 100"
+    ).all(chatId);
+    return recentRows.some((row) => rowMatchesWaMessageId(row, id, bare));
+  },
+
+  getRecentBotMessages(chatId, scope, limit = 5) {
+    const cleanChatId = String(chatId || '').trim();
+    if (!cleanChatId) return [];
+    const safeLimit = Math.min(15, Math.max(1, Number(limit) || 5));
+    return this.db.prepare(`
+      SELECT wa_message_id, content, created_at
+      FROM messages
+      WHERE chat_id=? AND scope=? AND role='assistant' AND wa_message_id IS NOT NULL
+      ORDER BY id DESC
+      LIMIT ?
+    `).all(cleanChatId, scope, safeLimit)
+      .reverse()
+      .map((row) => ({
+        messageId: row.wa_message_id,
+        contentPreview: String(row.content || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+        createdAt: row.created_at
+      }));
+  },
+
+  findMessageByWaId(chatId, waMessageId) {
+    const id = String(waMessageId || '').trim();
+    if (!chatId || !id) return null;
+    const exact = this.db.prepare(
+      'SELECT id, chat_id, scope, role, sender_id, content, wa_message_id, wa_message_ids_json, created_at FROM messages WHERE chat_id=? AND wa_message_id=? ORDER BY id DESC LIMIT 1'
+    ).get(chatId, id);
+    if (exact) return exact;
+    const bare = extractBareMessageId(id);
+    const recentRows = this.db.prepare(
+      'SELECT id, chat_id, scope, role, sender_id, content, wa_message_id, wa_message_ids_json, created_at FROM messages WHERE chat_id=? AND (wa_message_id IS NOT NULL OR wa_message_ids_json IS NOT NULL) ORDER BY id DESC LIMIT 100'
+    ).all(chatId);
+    return recentRows.find((row) => rowMatchesWaMessageId(row, id, bare)) || null;
+  },
+
+  applyMessageEdit({ chatId = null, messageId, bareMessageId = null, newContent }) {
+    const cleanId = String(messageId || '').trim();
+    const cleanContent = String(newContent || '').trim().slice(0, 4000);
+    if (!cleanId || !cleanContent) {
+      return { updatedMessages: 0, updatedPassive: 0 };
+    }
+    const bare = String(bareMessageId || extractBareMessageId(cleanId) || '').trim();
+    const cleanChatId = chatId ? String(chatId).trim() : null;
+
+    return this.db.transaction(() => {
+      const msgCandidates = cleanChatId
+        ? this.db.prepare('SELECT id, wa_message_id, wa_message_ids_json FROM messages WHERE chat_id=? AND (wa_message_id IS NOT NULL OR wa_message_ids_json IS NOT NULL) ORDER BY id DESC LIMIT 200').all(cleanChatId)
+        : this.db.prepare('SELECT id, wa_message_id, wa_message_ids_json FROM messages WHERE wa_message_id IS NOT NULL OR wa_message_ids_json IS NOT NULL ORDER BY id DESC LIMIT 200').all();
+      const updateMsg = this.db.prepare('UPDATE messages SET content=? WHERE id=?');
+      let updatedMessages = 0;
+      for (const row of msgCandidates) {
+        if (rowMatchesWaMessageId(row, cleanId, bare)) {
+          updatedMessages += updateMsg.run(cleanContent, row.id).changes;
+        }
+      }
+
+      let updatedPassive = 0;
+      const hasPassive = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_passive_messages'").get()
+      );
+      if (hasPassive) {
+        const passiveCandidates = cleanChatId
+          ? this.db.prepare('SELECT id, message_id FROM group_passive_messages WHERE chat_id=? AND message_id IS NOT NULL ORDER BY id DESC LIMIT 200').all(cleanChatId)
+          : this.db.prepare('SELECT id, message_id FROM group_passive_messages WHERE message_id IS NOT NULL ORDER BY id DESC LIMIT 200').all();
+        const updatePassive = this.db.prepare('UPDATE group_passive_messages SET content=? WHERE id=?');
+        for (const row of passiveCandidates) {
+          if (rowMatchesWaMessageId(row, cleanId, bare)) {
+            updatedPassive += updatePassive.run(cleanContent, row.id).changes;
+          }
+        }
+      }
+
+      return { updatedMessages, updatedPassive };
+    })();
+  },
+
+  applyMessageRevoke({ chatId = null, messageId, bareMessageId = null }) {
+    const cleanId = String(messageId || '').trim();
+    if (!cleanId) {
+      return { redactedMessages: 0, redactedPassive: 0 };
+    }
+    const bare = String(bareMessageId || extractBareMessageId(cleanId) || '').trim();
+    const cleanChatId = chatId ? String(chatId).trim() : null;
+    const tombstone = '[Pesan dihapus pengirim]';
+
+    return this.db.transaction(() => {
+      const msgCandidates = cleanChatId
+        ? this.db.prepare('SELECT id, wa_message_id, wa_message_ids_json FROM messages WHERE chat_id=? AND (wa_message_id IS NOT NULL OR wa_message_ids_json IS NOT NULL) ORDER BY id DESC LIMIT 200').all(cleanChatId)
+        : this.db.prepare('SELECT id, wa_message_id, wa_message_ids_json FROM messages WHERE wa_message_id IS NOT NULL OR wa_message_ids_json IS NOT NULL ORDER BY id DESC LIMIT 200').all();
+      const updateMsg = this.db.prepare('UPDATE messages SET content=? WHERE id=?');
+      let redactedMessages = 0;
+      for (const row of msgCandidates) {
+        if (rowMatchesWaMessageId(row, cleanId, bare)) {
+          redactedMessages += updateMsg.run(tombstone, row.id).changes;
+        }
+      }
+
+      let redactedPassive = 0;
+      const hasPassive = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_passive_messages'").get()
+      );
+      if (hasPassive) {
+        const passiveCandidates = cleanChatId
+          ? this.db.prepare('SELECT id, message_id FROM group_passive_messages WHERE chat_id=? AND message_id IS NOT NULL ORDER BY id DESC LIMIT 200').all(cleanChatId)
+          : this.db.prepare('SELECT id, message_id FROM group_passive_messages WHERE message_id IS NOT NULL ORDER BY id DESC LIMIT 200').all();
+        const updatePassive = this.db.prepare('UPDATE group_passive_messages SET content=? WHERE id=?');
+        for (const row of passiveCandidates) {
+          if (rowMatchesWaMessageId(row, cleanId, bare)) {
+            redactedPassive += updatePassive.run(tombstone, row.id).changes;
+          }
+        }
+      }
+
+      return { redactedMessages, redactedPassive };
+    })();
+  },
+
+  findRecentSenderName(chatId, participantId) {
+    const cleanChatId = String(chatId || '').trim();
+    const rawParticipant = String(participantId || '').trim();
+    if (!cleanChatId || !rawParticipant) return null;
+    const hasPassive = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_passive_messages'").get()
     );
+    if (!hasPassive) return null;
+    const barePart = rawParticipant.split('@')[0].split(':')[0];
+    const rows = this.db.prepare(
+      'SELECT sender_id FROM group_passive_messages WHERE chat_id=? AND sender_id IS NOT NULL ORDER BY id DESC LIMIT 100'
+    ).all(cleanChatId);
+    for (const row of rows) {
+      const label = String(row.sender_id || '').trim();
+      const match = label.match(/^(.+?)\s*\(([^)]+)\)$/);
+      if (match) {
+        const jid = match[2].trim();
+        if (jid === rawParticipant || (barePart && jid.split('@')[0].split(':')[0] === barePart)) {
+          return match[1].trim();
+        }
+      }
+    }
+    return null;
   },
 
   clearMessages(chatId) {

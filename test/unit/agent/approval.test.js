@@ -323,3 +323,51 @@ test('Stage 3: /approvals lists active items and /approve or /deny works without
   assert.deepEqual(resolved[1], { id: 'aa11', actorId: '6281@c.us', approved: false });
   assert.match(sent[3].text, /dibatalkan/);
 });
+
+test('Phase 7: ApprovalManager formats, validates, delivers, and persists send_whatsapp_event', async () => {
+  const { APPROVED_TOOLS } = require('../../../src/agent/approval-manager');
+  assert.equal(APPROVED_TOOLS.has('send_whatsapp_event'), true);
+
+  const items = new Map();
+  const savedEvents = [];
+  const delivered = [];
+  const db = {
+    createApproval: (item) => items.set(item.id, { tool_name: item.toolName, arguments: item.arguments }),
+    claimApproval: (id) => items.get(id) || null,
+    finishApproval: () => {},
+    saveWhatsappEvent: (ev) => savedEvents.push(ev)
+  };
+  const waha = {
+    sendEvent: async (chatId, payload) => {
+      delivered.push({ chatId, payload });
+      return { id: 'true_120363@g.us_EV99' };
+    }
+  };
+  const manager = new ApprovalManager({ db, waha, ownerJid: '6281@c.us' });
+
+  const req = await manager.create({
+    taskId: 't-ev',
+    chatId: '6281@c.us',
+    requesterId: '6281@c.us',
+    toolName: 'send_whatsapp_event',
+    args: {
+      targetId: '120363@g.us',
+      name: 'Rapat Produk',
+      startTime: 1800000000,
+      startTimeIso: '2027-01-15T10:00:00+07:00',
+      locationName: 'Zoom',
+      description: 'Review roadmap',
+      extraGuestsAllowed: false
+    }
+  });
+  assert.match(req.prompt, /Konfirmasi pengiriman acara Bubu/);
+  assert.match(req.prompt, /Rapat Produk/);
+  assert.match(req.prompt, /reaksi ✅ \/ ❌/);
+
+  const res = await manager.resolve({ id: req.approvalId, actorId: '6281@c.us', approved: true });
+  assert.deepEqual(res, { ok: true, sent: true });
+  assert.equal(delivered[0].chatId, '120363@g.us');
+  assert.equal(delivered[0].payload.name, 'Rapat Produk');
+  assert.equal(savedEvents.length, 1);
+  assert.equal(savedEvents[0].eventMessageId, 'true_120363@g.us_EV99');
+});

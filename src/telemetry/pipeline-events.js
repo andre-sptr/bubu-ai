@@ -142,7 +142,7 @@ function resolveToolGroup(toolRegistry, toolName) {
   if (name.includes('document') || name.includes('pdf') || name.includes('spreadsheet') || name.includes('file')) {
     return 'documents';
   }
-  if (name.includes('whatsapp') || name.includes('poll') || name.includes('waha') || name.includes('group') || name.includes('react') || name.includes('location') || name.includes('contact') || name.includes('link_preview') || name.includes('bot_message') || name.includes('recent_chat')) {
+  if (name.includes('whatsapp') || name.includes('poll') || name.includes('waha') || name.includes('group') || name.includes('react') || name.includes('location') || name.includes('contact') || name.includes('link_preview') || name.includes('bot_message') || name.includes('recent_chat') || name.includes('event') || name.includes('rsvp') || name.includes('pin')) {
     return 'waha';
   }
   if (name.includes('usage') || name.includes('bubu_usage') || name.includes('system')) {

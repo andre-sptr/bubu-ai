@@ -171,7 +171,20 @@ class WahaClient {
     }));
   }
 
-  createTypingKeepalive(chatId, { intervalMs, logger } = {}) {
+  setPresence(chatId, presence) {
+    const allowed = new Set(['online', 'offline', 'typing', 'recording', 'paused']);
+    const normalizedPresence = String(presence || '').trim().toLowerCase();
+    if (!allowed.has(normalizedPresence)) {
+      throw new Error(`Unsupported WAHA presence state: ${presence}`);
+    }
+    const body = { presence: normalizedPresence };
+    if (chatId) body.chatId = chatId;
+    return this._withRetry(() =>
+      this.request('POST', `/api/${encodeURIComponent(this.session)}/presence`, body)
+    );
+  }
+
+  _createIntervalKeepalive({ onTick, onStop, intervalMs, chatId, logger, label }) {
     const effectiveInterval = Number(intervalMs) > 0 ? Number(intervalMs) : this.typingKeepaliveMs;
     let timer = null;
     let started = false;
@@ -182,9 +195,9 @@ class WahaClient {
       if (stopped || inFlight) return;
       inFlight = true;
       try {
-        await this.startTyping(chatId);
+        await onTick();
       } catch (err) {
-        logger?.warn?.({ chatId, error: err.message }, 'WAHA typing keepalive failed');
+        logger?.warn?.({ chatId, error: err.message }, `WAHA ${label} keepalive failed`);
       } finally {
         inFlight = false;
       }
@@ -210,18 +223,44 @@ class WahaClient {
         }
         if (!started) return;
         try {
-          await this.stopTyping(chatId);
+          await onStop();
         } catch (err) {
-          logger?.warn?.({ chatId, error: err.message }, 'WAHA stopTyping failed');
+          logger?.warn?.({ chatId, error: err.message }, `WAHA ${label} stop failed`);
         }
       }
     };
+  }
+
+  createTypingKeepalive(chatId, { intervalMs, logger } = {}) {
+    return this._createIntervalKeepalive({
+      chatId,
+      intervalMs,
+      logger,
+      label: 'typing',
+      onTick: () => this.startTyping(chatId),
+      onStop: () => this.stopTyping(chatId)
+    });
+  }
+
+  createPresenceKeepalive(chatId, presence = 'typing', { intervalMs, logger } = {}) {
+    return this._createIntervalKeepalive({
+      chatId,
+      intervalMs,
+      logger,
+      label: `presence(${presence})`,
+      onTick: () => this.setPresence(chatId, presence),
+      onStop: () => this.setPresence(chatId, 'paused')
+    });
   }
 
   sendText(text, chatId, options = {}) {
     const body = { session: this.session, chatId, text };
     if (options.replyTo) body.reply_to = options.replyTo;
     if (options.mentions?.length) body.mentions = options.mentions;
+    if (typeof options.linkPreview === 'boolean') body.linkPreview = options.linkPreview;
+    if (typeof options.linkPreviewHighQuality === 'boolean') {
+      body.linkPreviewHighQuality = options.linkPreviewHighQuality;
+    }
     return this.request('POST', '/api/sendText', body);
   }
 
@@ -413,6 +452,109 @@ class WahaClient {
         undefined,
         { params: { limit, downloadMedia } }
       )
+    );
+  }
+
+  getChatMessageById(chatId, messageId, { downloadMedia = false } = {}) {
+    return this._withRetry(() =>
+      this.request(
+        'GET',
+        `/api/${encodeURIComponent(this.session)}/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+        undefined,
+        { params: { downloadMedia } }
+      )
+    );
+  }
+
+  getChatsOverview({ limit = 20, offset = 0, ids } = {}) {
+    const params = { limit, offset };
+    if (Array.isArray(ids) && ids.length > 0) params.ids = ids;
+    return this._withRetry(() =>
+      this.request(
+        'GET',
+        `/api/${encodeURIComponent(this.session)}/chats/overview`,
+        undefined,
+        { params }
+      )
+    );
+  }
+
+  getGroups({ limit = 30, offset = 0, exclude = 'participants' } = {}) {
+    const params = { limit, offset };
+    if (exclude) params.exclude = exclude;
+    return this._withRetry(() =>
+      this.request(
+        'GET',
+        `/api/${encodeURIComponent(this.session)}/groups`,
+        undefined,
+        { params }
+      )
+    );
+  }
+
+  getContactsAll({ limit = 50, offset = 0 } = {}) {
+    return this._withRetry(() =>
+      this.request('GET', '/api/contacts/all', undefined, {
+        params: { session: this.session, limit, offset }
+      })
+    );
+  }
+
+  sendEvent(chatId, {
+    name,
+    description = '',
+    startTime,
+    endTime = null,
+    locationName = '',
+    extraGuestsAllowed = false,
+    replyTo
+  } = {}) {
+    const event = {
+      name,
+      description: description ?? '',
+      startTime,
+      endTime: endTime ?? null,
+      extraGuestsAllowed: Boolean(extraGuestsAllowed)
+    };
+    if (locationName) {
+      event.location = { name: locationName };
+    }
+    const body = { chatId, event };
+    if (replyTo) body.reply_to = replyTo;
+    return this.request(
+      'POST',
+      `/api/${encodeURIComponent(this.session)}/events`,
+      body
+    );
+  }
+
+  pinMessage(chatId, messageId, duration = 604800) {
+    return this.request(
+      'POST',
+      `/api/${encodeURIComponent(this.session)}/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/pin`,
+      { duration }
+    );
+  }
+
+  unpinMessage(chatId, messageId) {
+    return this.request(
+      'POST',
+      `/api/${encodeURIComponent(this.session)}/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/unpin`
+    );
+  }
+
+  rejectCall(from, callId) {
+    return this.request(
+      'POST',
+      `/api/${encodeURIComponent(this.session)}/calls/reject`,
+      { from, id: callId }
+    );
+  }
+
+  restartSession() {
+    return this.request(
+      'POST',
+      `/api/sessions/${encodeURIComponent(this.session)}/restart`
     );
   }
 

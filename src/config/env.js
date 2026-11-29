@@ -32,7 +32,7 @@ function loadConfig(env = process.env) {
   // Optional MODEL_* overrides are available, so routine model selection needs no
   // per-tier capability flags or manual smoke-test configuration.
   const modelDefaults = {
-    fast: 'deepseek-flash',
+    fast: 'gemini/gemini-3.5-flash-lite',
     balanced: 'deepseek-v4-pro',
     reasoning: 'deepseek-v4-pro',
     coding: 'deepseek-v4-pro',
@@ -83,7 +83,19 @@ function loadConfig(env = process.env) {
       timeoutMs: parsePositiveInt(env.WAHA_TIMEOUT_MS, 15000),
       mediaTimeoutMs: parsePositiveInt(env.WAHA_MEDIA_TIMEOUT_MS, 60000),
       typingKeepaliveMs: parsePositiveInt(env.WAHA_TYPING_KEEPALIVE_MS, 12000),
-      progressReactions: parseBool(env.PROGRESS_REACTIONS_ENABLED, true)
+      progressReactions: parseBool(env.PROGRESS_REACTIONS_ENABLED, true),
+      autoRejectCalls: parseBool(env.WAHA_AUTO_REJECT_CALLS, false),
+      callRejectMessage: String(
+        env.WAHA_CALL_REJECT_MESSAGE ||
+        'Maaf, Bubu tidak dapat menerima panggilan suara atau video. Silakan kirim pesan teks atau voice note ya.'
+      ).trim(),
+      callReplyCooldownMs: parsePositiveInt(env.WAHA_CALL_REPLY_COOLDOWN_MS, 300000),
+      alertWebhookUrl: String(env.WAHA_ALERT_WEBHOOK_URL || '').trim(),
+      alertWebhookSecret: String(env.WAHA_ALERT_WEBHOOK_SECRET || '').trim(),
+      degradedGraceMs: parsePositiveInt(env.WAHA_DEGRADED_GRACE_MS, 120000),
+      autoRestartEnabled: parseBool(env.WAHA_AUTO_RESTART_ENABLED, false),
+      autoRestartMaxAttempts: Math.min(5, Math.max(1, parsePositiveInt(env.WAHA_AUTO_RESTART_MAX_ATTEMPTS, 2))),
+      autoRestartCooldownMs: parsePositiveInt(env.WAHA_AUTO_RESTART_COOLDOWN_MS, 600000)
     },
     search: {
       tavilyApiKey: env.TAVILY_API_KEY || '',
@@ -144,7 +156,8 @@ function loadConfig(env = process.env) {
       maxConcurrentJobs: parsePositiveInt(env.AGENT_MAX_CONCURRENT_JOBS, 1),
       messageRateLimit: parsePositiveInt(env.MESSAGE_RATE_LIMIT, 10),
       messageRateWindowMs: parsePositiveInt(env.MESSAGE_RATE_WINDOW_MS, 60000),
-      approvalTtlMinutes: parsePositiveInt(env.APPROVAL_TTL_MINUTES, 5)
+      approvalTtlMinutes: parsePositiveInt(env.APPROVAL_TTL_MINUTES, 5),
+      asyncMemoryCapture: parseBool(env.AGENT_ASYNC_MEMORY_CAPTURE, true)
     },
     visualizer: {
       enabled: parseBool(env.VISUALIZER_ENABLED, true),

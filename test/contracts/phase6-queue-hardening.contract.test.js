@@ -331,6 +331,6 @@ test('Phase 6 contract: backup hardening, PDF long-token/table wrapping, XLSX no
   assert.equal(pkg.scripts['test:phase6'], 'bash scripts/phase6-regression.sh');
   const readme = fs.readFileSync(path.join(projectRoot, 'README.md'), 'utf8');
   assert.equal(readme.includes('`/summary`'), false);
-  assert.equal(readme.includes('Schema Version 12'), true);
+  assert.match(readme, /Schema Version (1[2-9]|[2-9]\d+)/);
   assert.equal(readme.includes('npm run test:phase6'), true);
 });

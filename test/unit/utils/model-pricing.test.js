@@ -11,6 +11,8 @@ test('getModelRates maps DeepSeek V4 Pro, DeepSeek Flash, and legacy models accu
   assert.deepEqual(getModelRates('deepseek-flash', 'vision'), MODEL_RATES_PER_1M.deepseekFlash);
   assert.deepEqual(getModelRates('deepseek-v4.1-flash-1017', 'vision'), MODEL_RATES_PER_1M.deepseekFlash);
   assert.deepEqual(getModelRates('claude-sonnet-5-5', 'balanced'), MODEL_RATES_PER_1M.sonnet);
+  assert.deepEqual(getModelRates('gemini/gemini-3.5-flash-lite', 'fast'), MODEL_RATES_PER_1M.geminiFlashLite);
+  assert.deepEqual(getModelRates('gemini/gemini-3.5-flash', 'fast'), MODEL_RATES_PER_1M.geminiFlash);
   assert.deepEqual(getModelRates('gemini/gemini-3.1-pro-preview', 'summary'), MODEL_RATES_PER_1M.gemini);
   assert.deepEqual(getModelRates('', 'fast'), MODEL_RATES_PER_1M.fast);
   assert.deepEqual(getModelRates('', 'vision'), MODEL_RATES_PER_1M.vision);

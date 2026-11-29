@@ -10,6 +10,7 @@ const { productivityRepository } = require('./repositories/productivity.reposito
 const { documentRepository } = require('./repositories/document.repository');
 const { telemetryRepository } = require('./repositories/telemetry.repository');
 const { pollRepository } = require('./repositories/poll.repository');
+const { eventRepository } = require('./repositories/event.repository');
 
 class DatabaseStore {
   constructor(databasePath) {
@@ -213,12 +214,60 @@ class DatabaseStore {
               updated_at TEXT NOT NULL,
               PRIMARY KEY(poll_message_id, voter_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_poll_votes_poll
-              ON poll_votes(poll_message_id, updated_at DESC);
-          `);
-        }
+              CREATE INDEX IF NOT EXISTS idx_poll_votes_poll
+                ON poll_votes(poll_message_id, updated_at DESC);
+            `);
+          }
+          if (migration.version === 16) {
+            const tableExists = (tableName) => Boolean(
+              this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tableName)
+            );
+            if (tableExists('messages')) {
+              const msgCols = new Set(
+                this.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name)
+              );
+              if (!msgCols.has('wa_message_ids_json')) {
+                this.db.exec('ALTER TABLE messages ADD COLUMN wa_message_ids_json TEXT');
+              }
+            }
+            if (tableExists('approvals')) {
+              const appCols = new Set(
+                this.db.prepare('PRAGMA table_info(approvals)').all().map((c) => c.name)
+              );
+              if (!appCols.has('prompt_message_id')) {
+                this.db.exec('ALTER TABLE approvals ADD COLUMN prompt_message_id TEXT');
+              }
+              this.db.exec('CREATE INDEX IF NOT EXISTS idx_approvals_prompt_msg ON approvals(chat_id, prompt_message_id) WHERE prompt_message_id IS NOT NULL');
+            }
+            this.db.exec(`
+              CREATE TABLE IF NOT EXISTS whatsapp_events (
+                event_message_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                scope TEXT NOT NULL CHECK(scope IN ('personal','group')),
+                name TEXT NOT NULL,
+                description TEXT,
+                start_time INTEGER NOT NULL,
+                end_time INTEGER,
+                location_name TEXT,
+                extra_guests_allowed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+              );
+              CREATE INDEX IF NOT EXISTS idx_wa_events_chat
+                ON whatsapp_events(chat_id, created_at DESC);
+              CREATE TABLE IF NOT EXISTS whatsapp_event_rsvps (
+                event_message_id TEXT NOT NULL,
+                responder_id TEXT NOT NULL,
+                response TEXT NOT NULL,
+                extra_guest_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(event_message_id, responder_id)
+              );
+              CREATE INDEX IF NOT EXISTS idx_wa_event_rsvps_event
+                ON whatsapp_event_rsvps(event_message_id, updated_at DESC);
+            `);
+          }
 
-        this.db.exec(migration.sql);
+          this.db.exec(migration.sql);
         this.db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)')
           .run(migration.version, new Date().toISOString());
       });
@@ -248,7 +297,8 @@ Object.assign(
   productivityRepository,
   documentRepository,
   telemetryRepository,
-  pollRepository
+  pollRepository,
+  eventRepository
 );
 
 module.exports = { DatabaseStore, MIGRATIONS, cosineSimilarity };

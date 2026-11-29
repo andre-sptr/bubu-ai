@@ -306,6 +306,241 @@ function normalizeBotLid(value) {
   return bare && !/\s/.test(bare) ? `${bare}@lid` : '';
 }
 
+function parseSerializedMessageId(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  const match = raw.match(/^(true|false)_([^_]+@(?:c\.us|s\.whatsapp\.net|g\.us|lid))_(.+)$/i);
+  if (!match) return null;
+  const fromMe = match[1].toLowerCase() === 'true';
+  const chatId = normalizeJid(match[2]);
+  const rest = match[3];
+  let bareId = rest;
+  let participant = '';
+  const lastUnderscore = rest.lastIndexOf('_');
+  if (lastUnderscore > 0) {
+    const trailing = rest.slice(lastUnderscore + 1);
+    if (/^[^_]+@(?:c\.us|s\.whatsapp\.net|g\.us|lid)$/i.test(trailing)) {
+      bareId = rest.slice(0, lastUnderscore);
+      participant = normalizeJid(trailing);
+    }
+  }
+  if (!bareId) return null;
+  return { serialized: raw, fromMe, chatId, bareId, participant };
+}
+
+function extractBareMessageId(value) {
+  const parsed = parseSerializedMessageId(value);
+  return parsed ? parsed.bareId : String(value || '').trim();
+}
+
+function unescapeVcardValue(value) {
+  return String(value || '')
+    .replace(/\\n/gi, ' ')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseVcard(vcardText) {
+  const raw = String(vcardText || '');
+  if (!raw.trim()) return null;
+  const unfolded = raw.replace(/\r?\n[ \t]/g, '');
+  const lines = unfolded.split(/\r?\n/);
+  let fn = '';
+  let nName = '';
+  let organization = '';
+  const phones = [];
+  const seenPhones = new Set();
+
+  for (const line of lines) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const keyPart = line.slice(0, colonIdx).trim();
+    const valPart = line.slice(colonIdx + 1).trim();
+    if (!valPart) continue;
+    const propName = keyPart.split(';', 1)[0].replace(/^item\d+\./i, '').toUpperCase();
+
+    if (propName === 'FN' && !fn) {
+      fn = unescapeVcardValue(valPart);
+    } else if (propName === 'N' && !nName) {
+      const parts = valPart.split(';').map(unescapeVcardValue).filter(Boolean);
+      if (parts.length > 0) {
+        nName = parts.length >= 2 ? `${parts[1]} ${parts[0]}`.trim() : parts[0];
+      }
+    } else if (propName === 'ORG' && !organization) {
+      organization = valPart.split(';').map(unescapeVcardValue).filter(Boolean).join(', ');
+    } else if (propName === 'TEL' && phones.length < 5) {
+      const cleanedPhone = unescapeVcardValue(valPart).slice(0, 40);
+      const normKey = cleanedPhone.replace(/[^\d+]/g, '');
+      if (cleanedPhone && normKey.length >= 3 && !seenPhones.has(normKey)) {
+        seenPhones.add(normKey);
+        phones.push(cleanedPhone);
+      }
+    }
+  }
+
+  const displayName = (fn || nName).slice(0, 120);
+  if (!displayName && phones.length === 0) return null;
+  return {
+    displayName: displayName || phones[0] || 'Kontak',
+    phoneNumbers: phones,
+    ...(organization ? { organization: organization.slice(0, 120) } : {})
+  };
+}
+
+function extractLocationFromMessage(payload = {}, messageSources = []) {
+  const candidates = [];
+  if (payload?.location && typeof payload.location === 'object') {
+    candidates.push({ data: payload.location, isLive: Boolean(payload.location.isLive) });
+  }
+  for (const rawSource of messageSources) {
+    if (!rawSource || typeof rawSource !== 'object') continue;
+    for (const source of [rawSource, unwrapQuotedMessage(rawSource)]) {
+      if (source.locationMessage && typeof source.locationMessage === 'object') {
+        candidates.push({ data: source.locationMessage, isLive: false });
+      }
+      if (source.liveLocationMessage && typeof source.liveLocationMessage === 'object') {
+        candidates.push({ data: source.liveLocationMessage, isLive: true });
+      }
+    }
+  }
+
+  for (const entry of candidates) {
+    const loc = entry.data;
+    const rawLat = loc.latitude ?? loc.degreesLatitude ?? loc.lat;
+    const rawLon = loc.longitude ?? loc.degreesLongitude ?? loc.lng ?? loc.lon;
+    if (rawLat === null || rawLat === undefined || rawLat === '' ||
+        rawLon === null || rawLon === undefined || rawLon === '') {
+      continue;
+    }
+    const latitude = Number(rawLat);
+    const longitude = Number(rawLon);
+    if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+        !Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+      continue;
+    }
+    const name = firstNonEmpty([loc.name, loc.title, loc.description]).slice(0, 200);
+    const address = firstNonEmpty([loc.address]).slice(0, 300);
+    const url = firstNonEmpty([loc.url, loc.URL]).slice(0, 500);
+    const comment = firstNonEmpty([loc.caption, loc.comment]).slice(0, 500);
+    return {
+      latitude,
+      longitude,
+      ...(name ? { name } : {}),
+      ...(address ? { address } : {}),
+      ...(url ? { url } : {}),
+      ...(comment ? { comment } : {}),
+      isLive: Boolean(entry.isLive || loc.isLive || loc.sequenceNumber !== undefined)
+    };
+  }
+  return null;
+}
+
+function extractContactsFromMessage(payload = {}, messageSources = []) {
+  const rawItems = [];
+  const pushItem = (item) => {
+    if (!item) return;
+    if (typeof item === 'string') {
+      rawItems.push({ vcard: item, displayName: '' });
+    } else if (typeof item === 'object') {
+      rawItems.push({
+        vcard: String(item.vcard || item.vCard || ''),
+        displayName: String(item.displayName || item.fullName || item.name || '').trim()
+      });
+    }
+  };
+
+  if (Array.isArray(payload?.vCards)) payload.vCards.forEach(pushItem);
+  if (payload?.contact) pushItem(payload.contact);
+  if (Array.isArray(payload?.contacts)) payload.contacts.forEach(pushItem);
+
+  for (const rawSource of messageSources) {
+    if (!rawSource || typeof rawSource !== 'object') continue;
+    for (const source of [rawSource, unwrapQuotedMessage(rawSource)]) {
+      if (source.contactMessage && typeof source.contactMessage === 'object') {
+        pushItem(source.contactMessage);
+      }
+      if (Array.isArray(source.contactsArrayMessage?.contacts)) {
+        source.contactsArrayMessage.contacts.forEach(pushItem);
+      }
+    }
+  }
+
+  const parsed = [];
+  const seen = new Set();
+  for (const item of rawItems) {
+    if (parsed.length >= 10) break;
+    const fromVcard = parseVcard(item.vcard);
+    const displayName = (fromVcard?.displayName || item.displayName || '').slice(0, 120);
+    const phoneNumbers = fromVcard?.phoneNumbers || [];
+    const organization = fromVcard?.organization || '';
+    if (!displayName && phoneNumbers.length === 0) continue;
+    const dedupKey = `${displayName.toLowerCase()}|${phoneNumbers.join(',')}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    parsed.push({
+      displayName: displayName || phoneNumbers[0] || 'Kontak',
+      phoneNumbers,
+      ...(organization ? { organization } : {})
+    });
+  }
+  return parsed;
+}
+
+function extractPollCreation(messageSources = []) {
+  for (const rawSource of messageSources) {
+    if (!rawSource || typeof rawSource !== 'object') continue;
+    for (const source of [rawSource, unwrapQuotedMessage(rawSource)]) {
+      const poll = source.pollCreationMessage ||
+        source.pollCreationMessageV2 ||
+        source.pollCreationMessageV3;
+      if (!poll || typeof poll !== 'object') continue;
+      const name = String(poll.name || '').trim().slice(0, 255);
+      const rawOptions = Array.isArray(poll.options) ? poll.options : [];
+      const options = rawOptions
+        .map((opt) => typeof opt === 'string'
+          ? opt.trim()
+          : String(opt?.optionName ?? opt?.name ?? opt?.text ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 12);
+      if (!name || options.length < 2) continue;
+      const selectable = Number(poll.selectableOptionsCount ?? poll.selectableCount ?? 1);
+      const selectableOptionsCount = Number.isFinite(selectable) && selectable >= 0 ? Math.trunc(selectable) : 1;
+      const multipleAnswers = selectableOptionsCount === 0 || selectableOptionsCount > 1;
+      return { name, options, selectableOptionsCount, multipleAnswers };
+    }
+  }
+  return null;
+}
+
+function extractEventCreation(messageSources = []) {
+  for (const rawSource of messageSources) {
+    if (!rawSource || typeof rawSource !== 'object') continue;
+    for (const source of [rawSource, unwrapQuotedMessage(rawSource)]) {
+      const ev = source.eventMessage;
+      if (!ev || typeof ev !== 'object') continue;
+      const name = String(ev.name || '').trim().slice(0, 200);
+      const startTime = Number(ev.startTime || 0);
+      if (!name || !Number.isFinite(startTime) || startTime <= 0) continue;
+      const rawEnd = Number(ev.endTime || 0);
+      const endTime = Number.isFinite(rawEnd) && rawEnd > 0 ? Math.trunc(rawEnd) : null;
+      const description = String(ev.description || '').trim().slice(0, 2000);
+      const locationName = String(ev.location?.name || '').trim().slice(0, 200);
+      return {
+        name,
+        ...(description ? { description } : {}),
+        startTime: Math.trunc(startTime),
+        ...(endTime ? { endTime } : {}),
+        ...(locationName ? { locationName } : {}),
+        extraGuestsAllowed: Boolean(ev.extraGuestsAllowed)
+      };
+    }
+  }
+  return null;
+}
+
 function normalizeIncoming(body = {}) {
   const payload = body.payload || body.data || body;
   const data = payload._data || {};
@@ -391,6 +626,11 @@ function normalizeIncoming(body = {}) {
     payload.sender?.name
   ]).slice(0, 80);
 
+  const location = extractLocationFromMessage(payload, messageSources);
+  const contacts = extractContactsFromMessage(payload, messageSources);
+  const pollCreation = extractPollCreation(messageSources);
+  const eventCreation = extractEventCreation(messageSources);
+
   const bodyCandidates = [
     payload.body,
     payload.text,
@@ -444,6 +684,14 @@ function normalizeIncoming(body = {}) {
     hasMedia,
     isSticker,
     isAnimatedSticker,
+    location,
+    hasLocation: Boolean(location),
+    contacts,
+    hasContacts: contacts.length > 0,
+    pollCreation,
+    isPollCreation: Boolean(pollCreation),
+    eventCreation,
+    isEventCreation: Boolean(eventCreation),
     quote,
     mentions: collectMentionIds(payload, info, messageSources),
     eventId,
@@ -539,11 +787,264 @@ function normalizePollVote(body) {
   };
 }
 
+function normalizeReactionEvent(body) {
+  if (!body || typeof body !== 'object') return null;
+  const event = String(body.event || body.type || '').trim().toLowerCase();
+  if (event !== 'message.reaction') return null;
+
+  const payload = (body.payload && typeof body.payload === 'object' ? body.payload : null) ||
+    (body.data && typeof body.data === 'object' ? body.data : null) ||
+    body;
+  if (!payload || typeof payload !== 'object') return null;
+
+  const reactionObj = payload.reaction && typeof payload.reaction === 'object' ? payload.reaction : null;
+  if (!reactionObj) return null;
+
+  const targetMessageId = extractIdString(
+    reactionObj.messageId || reactionObj.key?.id || payload.messageId || ''
+  );
+  if (!targetMessageId) return null;
+
+  const info = payload._data?.Info || payload.Info || {};
+  const parsedTarget = parseSerializedMessageId(targetMessageId);
+  const rawFrom = extractIdString(payload.from);
+  const rawChat = extractIdString(payload.chatId) ||
+    extractIdString(info.Chat) ||
+    parsedTarget?.chatId ||
+    rawFrom ||
+    extractIdString(payload.to);
+  const chatId = rawChat ? normalizeJid(rawChat) : '';
+  if (!chatId) return null;
+
+  const rawSender = extractIdString(payload.author) ||
+    extractIdString(payload.participant) ||
+    extractIdString(info.Sender) ||
+    rawFrom ||
+    chatId;
+  const senderId = rawSender ? normalizeJid(rawSender) : '';
+  const fromMe = payload.fromMe === true || info.IsFromMe === true || body.me === true;
+  const emoji = typeof reactionObj.text === 'string'
+    ? reactionObj.text.trim()
+    : String(reactionObj.emoji || '').trim();
+  const session = extractIdString(body.session || payload.session || body.name || payload.name || 'default') || 'default';
+  const eventId = extractIdString(payload.id || body.id || '');
+  const timestamp = payload.timestamp ?? body.timestamp ?? null;
+
+  return {
+    session,
+    eventId,
+    chatId,
+    senderId,
+    fromMe,
+    targetMessageId,
+    bareTargetMessageId: extractBareMessageId(targetMessageId),
+    emoji,
+    timestamp
+  };
+}
+
+function normalizeEditedEvent(body) {
+  if (!body || typeof body !== 'object') return null;
+  const event = String(body.event || body.type || '').trim().toLowerCase();
+  if (event !== 'message.edited') return null;
+
+  const payload = (body.payload && typeof body.payload === 'object' ? body.payload : null) ||
+    (body.data && typeof body.data === 'object' ? body.data : null) ||
+    body;
+  if (!payload || typeof payload !== 'object') return null;
+
+  const data = payload._data || {};
+  const info = data.Info || payload.Info || {};
+  const editedMessageId = extractIdString(
+    payload.editedMessageId ||
+    payload.message?.protocolMessage?.key?.id ||
+    data.Message?.protocolMessage?.key?.id ||
+    data.RawMessage?.protocolMessage?.key?.id ||
+    ''
+  );
+  if (!editedMessageId) return null;
+
+  const rawNewBody = firstNonEmpty([
+    payload.body,
+    payload.text,
+    payload.editedText,
+    payload.message?.conversation,
+    payload.message?.extendedTextMessage?.text,
+    data.Message?.protocolMessage?.editedMessage?.conversation,
+    data.Message?.protocolMessage?.editedMessage?.extendedTextMessage?.text,
+    data.RawMessage?.protocolMessage?.editedMessage?.conversation,
+    data.RawMessage?.protocolMessage?.editedMessage?.extendedTextMessage?.text
+  ]);
+  if (!rawNewBody) return null;
+
+  const actionId = extractIdString(payload.id || payload.message?.id || '');
+  const rawChat = extractIdString(payload.chatId) ||
+    extractIdString(info.Chat) ||
+    parseSerializedMessageId(actionId)?.chatId ||
+    parseSerializedMessageId(editedMessageId)?.chatId ||
+    extractIdString(payload.from);
+  const chatId = rawChat ? normalizeJid(rawChat) : '';
+  if (!chatId) return null;
+
+  const rawSender = extractIdString(payload.author) ||
+    extractIdString(payload.participant) ||
+    extractIdString(info.Sender) ||
+    extractIdString(payload.from) ||
+    chatId;
+
+  return {
+    session: extractIdString(body.session || payload.session || 'default') || 'default',
+    chatId,
+    senderId: rawSender ? normalizeJid(rawSender) : '',
+    fromMe: payload.fromMe === true || info.IsFromMe === true || body.me === true,
+    editedMessageId,
+    bareEditedMessageId: extractBareMessageId(editedMessageId),
+    newBody: rawNewBody.slice(0, 4000),
+    timestamp: payload.timestamp ?? body.timestamp ?? null
+  };
+}
+
+function normalizeRevokedEvent(body) {
+  if (!body || typeof body !== 'object') return null;
+  const event = String(body.event || body.type || '').trim().toLowerCase();
+  if (event !== 'message.revoked') return null;
+
+  const payload = (body.payload && typeof body.payload === 'object' ? body.payload : null) ||
+    (body.data && typeof body.data === 'object' ? body.data : null) ||
+    body;
+  if (!payload || typeof payload !== 'object') return null;
+
+  const data = payload._data || {};
+  const info = data.Info || payload.Info || {};
+  const revokedMessageId = extractIdString(
+    payload.revokedMessageId ||
+    payload.after?.protocolMessage?.key?.id ||
+    payload.before?.id ||
+    data.Message?.protocolMessage?.key?.id ||
+    data.RawMessage?.protocolMessage?.key?.id ||
+    ''
+  );
+  if (!revokedMessageId) return null;
+
+  const afterId = extractIdString(payload.after?.id || payload.id || '');
+  const rawChat = extractIdString(payload.chatId) ||
+    extractIdString(info.Chat) ||
+    parseSerializedMessageId(afterId)?.chatId ||
+    parseSerializedMessageId(revokedMessageId)?.chatId ||
+    extractIdString(payload.after?.from) ||
+    extractIdString(payload.from);
+  const chatId = rawChat ? normalizeJid(rawChat) : '';
+  if (!chatId) return null;
+
+  const rawSender = extractIdString(payload.author) ||
+    extractIdString(payload.participant) ||
+    extractIdString(info.Sender) ||
+    extractIdString(payload.after?.author) ||
+    extractIdString(payload.from) ||
+    chatId;
+
+  return {
+    session: extractIdString(body.session || payload.session || 'default') || 'default',
+    chatId,
+    senderId: rawSender ? normalizeJid(rawSender) : '',
+    revokedMessageId,
+    bareRevokedMessageId: extractBareMessageId(revokedMessageId),
+    timestamp: payload.timestamp ?? payload.after?.timestamp ?? body.timestamp ?? null
+  };
+}
+
+function normalizeEventResponse(body) {
+  if (!body || typeof body !== 'object') return null;
+  const event = String(body.event || body.type || '').trim().toLowerCase();
+  if (event !== 'event.response') return null;
+
+  const payload = (body.payload && typeof body.payload === 'object' ? body.payload : null) ||
+    (body.data && typeof body.data === 'object' ? body.data : null) ||
+    body;
+  if (!payload || typeof payload !== 'object') return null;
+
+  const eventMessageId = extractIdString(
+    payload.eventMessageId ||
+    payload.eventCreationKey?.id ||
+    payload.event?.id ||
+    ''
+  );
+  if (!eventMessageId) return null;
+
+  const rawResponse = String(
+    payload.eventResponse?.response ?? payload.response ?? ''
+  ).trim().toUpperCase();
+  if (!rawResponse) return null;
+
+  const info = payload._data?.Info || payload.Info || {};
+  const rawResponder = extractIdString(payload.participant) ||
+    extractIdString(payload.author) ||
+    extractIdString(info.Sender) ||
+    extractIdString(payload.from);
+  const responderId = rawResponder ? normalizeJid(rawResponder) : '';
+  if (!responderId) return null;
+
+  const rawFrom = extractIdString(payload.from);
+  const rawChat = extractIdString(payload.chatId) ||
+    extractIdString(info.Chat) ||
+    parseSerializedMessageId(payload.eventCreationKey?.id)?.chatId ||
+    parseSerializedMessageId(payload.id)?.chatId ||
+    (rawFrom.endsWith('@g.us') ? rawFrom : '') ||
+    extractIdString(payload.eventCreationKey?.from) ||
+    responderId;
+  const chatId = rawChat ? normalizeJid(rawChat) : responderId;
+  const extraGuestCount = Math.max(0, Math.trunc(Number(payload.eventResponse?.extraGuestCount ?? payload.extraGuestCount ?? 0) || 0));
+
+  return {
+    session: extractIdString(body.session || payload.session || 'default') || 'default',
+    chatId,
+    responderId,
+    eventMessageId,
+    bareEventMessageId: extractBareMessageId(eventMessageId),
+    response: rawResponse,
+    extraGuestCount,
+    timestamp: payload.timestamp ?? payload.eventResponse?.timestampMs ?? body.timestamp ?? null
+  };
+}
+
+function normalizeCallEvent(body) {
+  if (!body || typeof body !== 'object') return null;
+  const event = String(body.event || body.type || '').trim().toLowerCase();
+  if (event !== 'call.received') return null;
+
+  const payload = (body.payload && typeof body.payload === 'object' ? body.payload : null) ||
+    (body.data && typeof body.data === 'object' ? body.data : null) ||
+    body;
+  if (!payload || typeof payload !== 'object') return null;
+
+  const callId = extractIdString(payload.id || payload.callId || '');
+  const rawFrom = extractIdString(payload.from || payload.caller || '');
+  const from = rawFrom ? normalizeJid(rawFrom) : '';
+  if (!callId || !from) return null;
+
+  return {
+    session: extractIdString(body.session || payload.session || 'default') || 'default',
+    callId,
+    from,
+    isVideo: Boolean(payload.isVideo),
+    isGroup: Boolean(payload.isGroup),
+    timestamp: payload.timestamp ?? body.timestamp ?? null
+  };
+}
+
 module.exports = {
   collectMentionIds,
   unwrapQuotedMessage,
   extractQuoteContext,
+  parseSerializedMessageId,
+  extractBareMessageId,
+  parseVcard,
   normalizeIncoming,
   normalizeSessionStatus,
-  normalizePollVote
+  normalizePollVote,
+  normalizeReactionEvent,
+  normalizeEditedEvent,
+  normalizeRevokedEvent,
+  normalizeEventResponse,
+  normalizeCallEvent
 };

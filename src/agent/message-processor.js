@@ -2,7 +2,8 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const { normalizeJid } = require('../config/env');
 const { ResponseHandler } = require('../channels/response-handler');
-const { normalizeIncoming } = require('../channels/waha/normalizer');
+const { normalizeIncoming, normalizeCallEvent } = require('../channels/waha/normalizer');
+const { handleReactionEvent } = require('./reaction-handler');
 const { normalizeMediaUrl } = require('../utils/media-http');
 const { detectMediaKind } = require('../media/media-validator');
 const { classifyTask } = require('./model-router');
@@ -47,6 +48,34 @@ class MessageProcessor {
   constructor({ config, db, waha, responseHandler = null, sessionMonitor = null, agent, approvalManager, provider, router, documentService, memoryService, mediaService, logger, pipelineEvents = null }) {
     Object.assign(this, { config, db, waha, sessionMonitor, agent, approvalManager, provider, router, documentService, memoryService, mediaService, logger, pipelineEvents });
     this.responseHandler = responseHandler || new ResponseHandler({ waha, mediaService, config, logger });
+    this._backgroundTasks = new Set();
+  }
+
+  _trackBackgroundTask(promise) {
+    const tracked = Promise.resolve(promise)
+      .catch(() => {})
+      .finally(() => {
+        this._backgroundTasks.delete(tracked);
+      });
+    this._backgroundTasks.add(tracked);
+    return tracked;
+  }
+
+  async flushBackgroundTasks(timeoutMs = 10000) {
+    if (!this._backgroundTasks || this._backgroundTasks.size === 0) return;
+    const pending = Promise.allSettled([...this._backgroundTasks]);
+    if (!Number.isFinite(Number(timeoutMs)) || Number(timeoutMs) <= 0) {
+      await pending;
+      return;
+    }
+    let timer;
+    await Promise.race([
+      pending,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, Number(timeoutMs));
+        timer.unref?.();
+      })
+    ]).finally(() => clearTimeout(timer));
   }
 
   async sendConfiguredResponse(text, chatId, mode) {
@@ -99,13 +128,60 @@ class MessageProcessor {
     };
   }
 
+  async handleCallEvent(payload) {
+    const call = normalizeCallEvent(payload);
+    if (!call || this.config?.waha?.autoRejectCalls !== true) return;
+    if (typeof this.waha?.rejectCall === 'function') {
+      try {
+        await this.waha.rejectCall(call.from, call.callId);
+      } catch (error) {
+        this.logger?.warn?.({ from: call.from, callId: call.callId, error: error?.message }, 'WAHA rejectCall failed');
+      }
+    }
+    if (!call.isGroup && this.config?.waha?.callRejectMessage) {
+      let callerId = normalizeJid(call.from);
+      if (callerId.endsWith('@lid') && typeof this.waha?.resolveLid === 'function') {
+        try {
+          callerId = normalizeJid(await this.waha.resolveLid(callerId));
+        } catch (err) {
+          this.logger?.warn?.({ callerId, error: err?.message }, 'Unable to resolve caller LID');
+        }
+      }
+      const cooldownMs = this.config?.waha?.callReplyCooldownMs || 300000;
+      const rate = typeof this.db?.consumeRateLimit === 'function'
+        ? this.db.consumeRateLimit(`call_reply:${callerId}`, { limit: 1, windowMs: cooldownMs })
+        : { allowed: true };
+      if (rate.allowed && typeof this.responseHandler?.sendText === 'function') {
+        try {
+          await this.responseHandler.sendText(this.config.waha.callRejectMessage, callerId, { format: false });
+        } catch (err) {
+          this.logger?.warn?.({ callerId, error: err?.message }, 'Call auto-reply failed');
+        }
+      }
+    }
+  }
+
   async process(payload, meta = null) {
+    const explicitEvent = String(payload?.event || payload?.type || '').trim().toLowerCase();
+    if (explicitEvent === 'message.reaction') {
+      await handleReactionEvent(this, payload, meta);
+      return;
+    }
+    if (explicitEvent === 'call.received') {
+      await this.handleCallEvent(payload);
+      return;
+    }
+
     const msg = normalizeIncoming(payload);
     if (msg.botId || msg.botLid) {
       this.sessionMonitor?.updateBotIdentity?.({ id: msg.botId, lid: msg.botLid });
     }
     msg.chatId = normalizeJid(msg.chatId);
-    if (!msg.chatId || (!msg.text && !msg.hasMedia && !msg.quote?.present && !msg.quote?.rejected) || msg.fromMe) return;
+    if (!msg.chatId || (
+      !msg.text && !msg.hasMedia && !msg.hasLocation && !msg.hasContacts &&
+      !msg.isPollCreation && !msg.isEventCreation &&
+      !msg.quote?.present && !msg.quote?.rejected
+    ) || msg.fromMe) return;
     if (msg.chatId.endsWith('@broadcast') || msg.chatId.endsWith('@newsletter')) return;
     if (msg.eventType && msg.eventType !== 'message') return;
 
@@ -130,11 +206,44 @@ class MessageProcessor {
     let historyUserText = currentMessageText;
     let attachmentEvidence = null;
     let voiceInstruction = null;
+    const locationContext = msg.hasLocation ? msg.location : null;
+    const contactCardsContext = msg.hasContacts ? msg.contacts : null;
     const quoteContext = msg.quote?.present || msg.quote?.rejected ? msg.quote : null;
     if (isGroup) {
       if (msg.isSticker && !currentMessageText) {
         this.pipelineEvents?.discardActiveRun?.(runId);
         return;
+      }
+      if (msg.isPollCreation && msg.eventId && typeof this.db?.savePoll === 'function') {
+        try {
+          this.db.savePoll({
+            pollMessageId: msg.eventId,
+            chatId: msg.chatId,
+            scope: 'group',
+            question: msg.pollCreation.name,
+            options: msg.pollCreation.options,
+            multipleAnswers: Boolean(msg.pollCreation.multipleAnswers)
+          });
+        } catch (err) {
+          this.logger?.warn?.({ chatId: msg.chatId, error: err?.message }, 'Unable to persist inbound group poll metadata');
+        }
+      }
+      if (msg.isEventCreation && msg.eventId && typeof this.db?.saveWhatsappEvent === 'function') {
+        try {
+          this.db.saveWhatsappEvent({
+            eventMessageId: msg.eventId,
+            chatId: msg.chatId,
+            scope: 'group',
+            name: msg.eventCreation.name,
+            description: msg.eventCreation.description || '',
+            startTime: msg.eventCreation.startTime,
+            endTime: msg.eventCreation.endTime || null,
+            locationName: msg.eventCreation.locationName || '',
+            extraGuestsAllowed: Boolean(msg.eventCreation.extraGuestsAllowed)
+          });
+        } catch (err) {
+          this.logger?.warn?.({ chatId: msg.chatId, error: err?.message }, 'Unable to persist inbound group event metadata');
+        }
       }
       const snap = typeof this.sessionMonitor?.snapshot === 'function'
         ? this.sessionMonitor.snapshot()
@@ -160,6 +269,16 @@ class MessageProcessor {
           const fname = msg.media?.filename || msg.media?.fileName;
           const stub = fname ? `[Mengirim ${label}: ${fname}]` : `[Mengirim ${label}]`;
           passiveContent = currentMessageText ? `${stub} ${currentMessageText}` : stub;
+        } else if (locationContext) {
+          const locLabel = locationContext.name || `${locationContext.latitude}, ${locationContext.longitude}`;
+          passiveContent = currentMessageText ? `[Mengirim lokasi: ${locLabel}] ${currentMessageText}` : `[Mengirim lokasi: ${locLabel}]`;
+        } else if (contactCardsContext?.length) {
+          const names = contactCardsContext.map((c) => c.displayName).join(', ');
+          passiveContent = currentMessageText ? `[Mengirim kontak: ${names}] ${currentMessageText}` : `[Mengirim kontak: ${names}]`;
+        } else if (msg.isPollCreation) {
+          passiveContent = `[Membuat polling: ${msg.pollCreation.name}]`;
+        } else if (msg.isEventCreation) {
+          passiveContent = `[Membuat acara: ${msg.eventCreation.name}]`;
         }
         const passiveSender = msg.pushName && rawSenderId
           ? `${msg.pushName} (${rawSenderId})`
@@ -207,6 +326,38 @@ class MessageProcessor {
     if (scope === 'untrusted') {
       this.pipelineEvents?.discardActiveRun?.(runId);
       return;
+    }
+
+    if (!isGroup && msg.isPollCreation && msg.eventId && typeof this.db?.savePoll === 'function') {
+      try {
+        this.db.savePoll({
+          pollMessageId: msg.eventId,
+          chatId: msg.chatId,
+          scope: 'personal',
+          question: msg.pollCreation.name,
+          options: msg.pollCreation.options,
+          multipleAnswers: Boolean(msg.pollCreation.multipleAnswers)
+        });
+      } catch (err) {
+        this.logger?.warn?.({ chatId: msg.chatId, error: err?.message }, 'Unable to persist inbound personal poll metadata');
+      }
+    }
+    if (!isGroup && msg.isEventCreation && msg.eventId && typeof this.db?.saveWhatsappEvent === 'function') {
+      try {
+        this.db.saveWhatsappEvent({
+          eventMessageId: msg.eventId,
+          chatId: msg.chatId,
+          scope: 'personal',
+          name: msg.eventCreation.name,
+          description: msg.eventCreation.description || '',
+          startTime: msg.eventCreation.startTime,
+          endTime: msg.eventCreation.endTime || null,
+          locationName: msg.eventCreation.locationName || '',
+          extraGuestsAllowed: Boolean(msg.eventCreation.extraGuestsAllowed)
+        });
+      } catch (err) {
+        this.logger?.warn?.({ chatId: msg.chatId, error: err?.message }, 'Unable to persist inbound personal event metadata');
+      }
     }
 
     if (owner && rawSenderId.endsWith('@lid')) {
@@ -531,6 +682,41 @@ class MessageProcessor {
       }
 
       if (quoteContext?.present && !quoteContext?.rejected &&
+          quoteContext.sameChat === true && quoteContext.hasMedia &&
+          !quoteContext.media?.url && quoteContext.quotedMessageId &&
+          !msg.hasMedia && !quoteContext.isSticker && !quoteContext.referencedDocument &&
+          typeof this.waha?.getChatMessageById === 'function') {
+        try {
+          const fetchedMsg = await this.waha.getChatMessageById(msg.chatId, quoteContext.quotedMessageId, { downloadMedia: true });
+          const fetchedChat = normalizeJid(fetchedMsg?.chatId || fetchedMsg?.from || fetchedMsg?._data?.Info?.Chat || '');
+          const sameFetchedChat = !fetchedChat || fetchedChat === msg.chatId || (rawChatId && fetchedChat === rawChatId);
+          const fetchedMedia = sameFetchedChat && fetchedMsg?.media && typeof fetchedMsg.media === 'object'
+            ? fetchedMsg.media
+            : null;
+          const rawFetchedUrl = typeof fetchedMedia?.url === 'string' ? fetchedMedia.url.trim() : '';
+          if (rawFetchedUrl && !/mmg\.whatsapp\.net/i.test(rawFetchedUrl)) {
+            quoteContext.media = {
+              url: rawFetchedUrl,
+              ...(fetchedMedia.mimetype ? { mimetype: String(fetchedMedia.mimetype).slice(0, 120) } : (quoteContext.mimeType ? { mimetype: quoteContext.mimeType } : {})),
+              ...(fetchedMedia.filename || fetchedMedia.fileName ? { filename: String(fetchedMedia.filename || fetchedMedia.fileName).trim() } : {})
+            };
+          }
+        } catch (fetchErr) {
+          const status = Number(fetchErr?.status || fetchErr?.response?.status || fetchErr?.cause?.status || 0);
+          if (status === 404 || status === 410) {
+            quoteContext.mediaExpired = true;
+          } else {
+            quoteContext.mediaFetchFailed = true;
+          }
+          this.logger?.warn?.({
+            chatId: msg.chatId,
+            status: status || undefined,
+            error: fetchErr?.message
+          }, 'Unable to fetch quoted media by messageId');
+        }
+      }
+
+      if (quoteContext?.present && !quoteContext?.rejected &&
           quoteContext.hasMedia && quoteContext.media?.url &&
           !msg.hasMedia && !quoteContext.isSticker && !quoteContext.referencedDocument) {
         try {
@@ -597,6 +783,22 @@ class MessageProcessor {
             error: quotedErr?.message
           }, 'Unable to process quoted media');
         }
+      }
+
+      if (locationContext && !text) {
+        const locLabel = locationContext.name || `${locationContext.latitude}, ${locationContext.longitude}`;
+        text = 'Tolong bantu proses lokasi yang saya kirim.';
+        historyUserText = historyUserText || `[Mengirim lokasi: ${locLabel}]`;
+      } else if (contactCardsContext?.length && !text) {
+        const names = contactCardsContext.map((c) => c.displayName).join(', ');
+        text = 'Tolong bantu proses kartu kontak yang saya kirim.';
+        historyUserText = historyUserText || `[Mengirim kontak: ${names}]`;
+      } else if (msg.isPollCreation && !text) {
+        text = `Saya baru membuat polling: ${msg.pollCreation.name}`;
+        historyUserText = historyUserText || `[Membuat polling: ${msg.pollCreation.name}]`;
+      } else if (msg.isEventCreation && !text) {
+        text = `Saya baru membuat acara: ${msg.eventCreation.name}`;
+        historyUserText = historyUserText || `[Membuat acara: ${msg.eventCreation.name}]`;
       }
 
       if (!text && quoteContext?.present) {
@@ -683,8 +885,12 @@ class MessageProcessor {
       const history = this.db.getHistory(msg.chatId, scope, 16, eventId);
       this.db.addMessage({
         chatId: msg.chatId, scope, role: 'user',
-        senderId, content: historyUserText || text, eventId
+        senderId, content: historyUserText || text, eventId,
+        ...(msg.eventId ? { waMessageId: msg.eventId } : {})
       });
+      const recentBotMessages = typeof this.db?.getRecentBotMessages === 'function'
+        ? (this.db.getRecentBotMessages(msg.chatId, scope, 5) || [])
+        : [];
       const memoryContext = {
         scope,
         ownerId: scope === 'personal' ? senderId : null,
@@ -742,6 +948,9 @@ class MessageProcessor {
         text, chatId: msg.chatId, requesterId: senderId, scope, history, memories, projects,
         captionContext, voiceInstruction, attachmentEvidence, quoteContext,
         ...(passiveGroupMessages.length > 0 ? { passiveGroupMessages } : {}),
+        ...(recentBotMessages.length > 0 ? { recentBotMessages } : {}),
+        ...(locationContext ? { locationContext } : {}),
+        ...(contactCardsContext?.length > 0 ? { contactCardsContext } : {}),
         sourceEventId: eventId,
         incomingMessageId: msg.eventId || null
       });
@@ -780,8 +989,24 @@ class MessageProcessor {
                   replyTo: msg.eventId
                 })
               : await this.responseHandler.sendAssistantResponse(responseText, msg.chatId, outputMode);
-            const waMessageId = deliveryReceipt?.deliveries?.[0]?.messageId || deliveryReceipt?.messageId || null;
-            const willCaptureMemory = Boolean(this.memoryService && !msg.hasMedia && !quoteContext && !isGreetingFastPath);
+            const firstDelivery = deliveryReceipt?.deliveries?.[0] || deliveryReceipt;
+            const waMessageId = firstDelivery?.messageId || null;
+            const waMessageIds = Array.isArray(firstDelivery?.messageIds) && firstDelivery.messageIds.length > 0
+              ? firstDelivery.messageIds
+              : (waMessageId ? [waMessageId] : null);
+            const shouldSaveMemoryEvent = Boolean(
+              this.memoryService &&
+              !msg.hasMedia &&
+              !quoteContext &&
+              !locationContext &&
+              !contactCardsContext?.length &&
+              !isGreetingFastPath
+            );
+            const willCaptureMemory = Boolean(
+              shouldSaveMemoryEvent &&
+              !result?.memoryMutated
+            );
+            const runAsyncCapture = this.config?.agent?.asyncMemoryCapture === true;
 
             this.db.finishTaskResponse(result.taskId, 'sent');
             this.pipelineEvents?.emitStage?.({
@@ -800,7 +1025,7 @@ class MessageProcessor {
                 durationMs: Date.now() - deliveryStarted,
                 ...(result?.awaitingApproval ? { approvalStatus: 'awaiting_approval' } : {})
               },
-              runCompleted: !willCaptureMemory && !result?.awaitingApproval
+              runCompleted: (!willCaptureMemory || runAsyncCapture) && !result?.awaitingApproval
             });
             if (progressReacted && !progressSettled) {
               progressSettled = true;
@@ -809,37 +1034,54 @@ class MessageProcessor {
             this.db.addMessage({
               chatId: msg.chatId, scope, role: 'assistant',
               content: responseText, eventId,
-              ...(waMessageId ? { waMessageId } : {})
+              ...(waMessageId ? { waMessageId } : {}),
+              ...(waMessageIds ? { waMessageIds } : {})
             });
+            if (result?.awaitingApproval && result?.approvalId && waMessageId && typeof this.db?.setApprovalPromptMessageId === 'function') {
+              this.db.setApprovalPromptMessageId(result.approvalId, waMessageId);
+            }
             await stopTypingOnce();
-            if (willCaptureMemory) {
+            if (shouldSaveMemoryEvent) {
               try {
-                this.pipelineEvents?.emitStage?.({
-                  runId,
-                  stage: 'context',
-                  phase: 'progress',
-                  label: 'Menyimpan memori episodik pasca-percakapan',
-                  chatId: msg.chatId,
-                  scope,
-                  meta: { postTurn: true }
-                });
                 this.db.saveMemoryEvent({
                   ...memoryContext,
                   eventType: 'conversation_turn',
                   summary: `${memoryEligibleText.slice(0, 500)} => ${responseText.slice(0, 500)}`,
                   sourceEventId: eventId
                 });
-                const captureResult = await this.memoryService.captureFromTurn({
-                  ...memoryContext,
-                  userText: memoryEligibleText,
-                  assistantText: responseText,
-                  sourceEventId: eventId
-                });
-                if (captureResult?.captured > 0) {
-                  await this.memoryService.backfillEmbeddings?.({ ...memoryContext, limit: 2 });
-                }
               } catch (memoryError) {
                 this.logger.warn({ error: memoryError.message }, 'Memory capture failed');
+              }
+            }
+            if (willCaptureMemory) {
+              const runPostTurnCapture = async () => {
+                try {
+                  this.pipelineEvents?.emitStage?.({
+                    runId,
+                    stage: 'context',
+                    phase: 'progress',
+                    label: 'Menyimpan memori episodik pasca-percakapan',
+                    chatId: msg.chatId,
+                    scope,
+                    meta: { postTurn: true }
+                  });
+                  const captureResult = await this.memoryService.captureFromTurn({
+                    ...memoryContext,
+                    userText: memoryEligibleText,
+                    assistantText: responseText,
+                    sourceEventId: eventId
+                  });
+                  if (captureResult?.captured > 0) {
+                    await this.memoryService.backfillEmbeddings?.({ ...memoryContext, limit: 2 });
+                  }
+                } catch (memoryError) {
+                  this.logger.warn({ error: memoryError.message }, 'Memory capture failed');
+                }
+              };
+              if (runAsyncCapture) {
+                this._trackBackgroundTask(runPostTurnCapture());
+              } else {
+                await runPostTurnCapture();
               }
             }
           } catch (error) {

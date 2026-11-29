@@ -1,3 +1,5 @@
+const { extractBareMessageId } = require('../../channels/waha/normalizer');
+
 const pollRepository = {
   savePoll({ pollMessageId, chatId, scope = 'group', question, options = [], multipleAnswers = false }) {
     const cleanPollId = String(pollMessageId || '').trim();
@@ -21,6 +23,16 @@ const pollRepository = {
     const cleanPollId = String(pollMessageId || '').trim();
     const cleanVoterId = String(voterId || '').trim();
     if (!cleanPollId || !cleanVoterId) return false;
+    let canonicalPollId = cleanPollId;
+    const exactPoll = this.db.prepare('SELECT poll_message_id FROM polls WHERE poll_message_id=?').get(cleanPollId);
+    if (!exactPoll) {
+      const bare = extractBareMessageId(cleanPollId);
+      if (bare) {
+        const recentPolls = this.db.prepare('SELECT poll_message_id FROM polls ORDER BY created_at DESC LIMIT 50').all();
+        const matched = recentPolls.find((row) => extractBareMessageId(row.poll_message_id) === bare);
+        if (matched) canonicalPollId = matched.poll_message_id;
+      }
+    }
     const cleanOptions = Array.isArray(selectedOptions)
       ? [...new Set(selectedOptions.map((opt) => String(opt || '').trim()).filter(Boolean))]
       : [];
@@ -31,7 +43,7 @@ const pollRepository = {
       ON CONFLICT(poll_message_id,voter_id)
       DO UPDATE SET selected_options_json=excluded.selected_options_json,
                     updated_at=excluded.updated_at
-    `).run(cleanPollId, cleanVoterId, JSON.stringify(cleanOptions), now);
+    `).run(canonicalPollId, cleanVoterId, JSON.stringify(cleanOptions), now);
     return true;
   },
 

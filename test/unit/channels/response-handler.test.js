@@ -447,3 +447,62 @@ test('Stage 1: sendLinkPreview blocks DNS resolutions to private networks and fa
     /could not be resolved safely/i
   );
 });
+
+test('Phase 7: ResponseHandler forwards linkPreview, activates recording presence during TTS, and delivers event/pin/unpin', async () => {
+  const presenceCalls = [];
+  const extraCalls = [];
+  const h = harness({
+    setPresence: async (chatId, presence) => { presenceCalls.push([chatId, presence]); },
+    sendEvent: async (chatId, payload) => { extraCalls.push({ type: 'event', chatId, payload }); return { id: 'ev-1' }; },
+    pinMessage: async (chatId, messageId, duration) => { extraCalls.push({ type: 'pin', chatId, messageId, duration }); return { success: true }; },
+    unpinMessage: async (chatId, messageId) => { extraCalls.push({ type: 'unpin', chatId, messageId }); return { success: true }; }
+  });
+
+  await h.handler.sendAssistantResponse('Hasil', 'chat@c.us', 'text', { linkPreview: false, linkPreviewHighQuality: true });
+  assert.equal(h.calls[0].options.linkPreview, false);
+  assert.equal(h.calls[0].options.linkPreviewHighQuality, true);
+
+  await h.handler.sendAssistantResponse('Suara', 'chat@c.us', 'voice');
+  assert.deepEqual(presenceCalls, [
+    ['chat@c.us', 'recording'],
+    ['chat@c.us', 'paused']
+  ]);
+
+  // Presence paused even when TTS throws
+  presenceCalls.length = 0;
+  h.mediaService.createVoiceReply = async () => { throw new Error('TTS fail'); };
+  await assert.rejects(() => h.handler.sendAssistantResponse('Suara', 'chat@c.us', 'voice'), /TTS fail/);
+  assert.deepEqual(presenceCalls, [
+    ['chat@c.us', 'recording'],
+    ['chat@c.us', 'paused']
+  ]);
+
+  const evReceipt = await h.handler.send({
+    type: 'event',
+    chatId: 'group@g.us',
+    name: '**Rapat Tim**',
+    description: 'Agenda *penting*',
+    options: { startTime: 1800000000, endTime: 1800003600, locationName: 'Zoom', extraGuestsAllowed: true, replyTo: 'm0' }
+  });
+  assert.equal(evReceipt.type, 'event');
+  assert.equal(evReceipt.messageId, 'ev-1');
+  assert.equal(extraCalls[0].payload.name, '*Rapat Tim*');
+  assert.equal(extraCalls[0].payload.description, 'Agenda _penting_');
+
+  const pinReceipt = await h.handler.send({ type: 'pin', chatId: 'group@g.us', messageId: 'm1', options: { duration: 86400 } });
+  assert.equal(pinReceipt.type, 'pin');
+  assert.deepEqual(extraCalls[1], { type: 'pin', chatId: 'group@g.us', messageId: 'm1', duration: 86400 });
+
+  const unpinReceipt = await h.handler.send({ type: 'unpin', chatId: 'group@g.us', messageId: 'm1' });
+  assert.equal(unpinReceipt.type, 'unpin');
+  assert.deepEqual(extraCalls[2], { type: 'unpin', chatId: 'group@g.us', messageId: 'm1' });
+
+  await assert.rejects(
+    () => h.handler.pinMessage('group@g.us', 'm1', 123),
+    /Pin duration must be/
+  );
+  await assert.rejects(
+    () => h.handler.sendEvent('group@g.us', { name: 'Bad', startTime: 100, endTime: 50 }),
+    /endTime must be greater/
+  );
+});

@@ -39,7 +39,7 @@ function classifyTask(text = '') {
   ) {
     return 'agent';
   }
-  if (/\b(lalu|kemudian|setelah itu|kerjakan|jalankan|tolong.*kirim|kirimkan|ingatkan|jadwalkan)\b/.test(s)) {
+  if (/\b(lalu|kemudian|setelah itu|kerjakan|jalankan|tolong.*kirim|kirimkan|ingatkan|jadwalkan|buatkan\s+(?:poll|polling|undangan|acara|event|task|tugas|reminder|pengingat|dokumen|pdf|docx|xlsx|excel|spreadsheet)|carikan\s+info|cari\s+(?:kontak|chat|grup|di\s+web)|cek\s+(?:pemakaian|penggunaan|token|biaya|status\s+(?:sistem|waha)))\b/.test(s)) {
     return 'tool_action';
   }
   if (s.length > 700 || /\b(analisis mendalam|evaluasi|bandingkan|susun strategi|rancangan|arsitektur)\b/.test(s)) return 'reasoning';

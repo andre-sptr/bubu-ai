@@ -1,5 +1,7 @@
 # Walkthrough Peningkatan Bubu AI (`bubu-whatsapp-agent`)
 
+> **Catatan historis:** Dokumen ini adalah snapshot titik waktu dari `2026-11-26` (commit `5832040`). Pembaruan WIP Phase 7 berikutnya (termasuk `MODEL_FAST=gemini/gemini-3.5-flash-lite`, Schema v16, dan `119` berkas JS/CJS) terdokumentasi di [README.md](../README.md).
+
 Implementasi peningkatan berdasarkan hasil audit SQLite (`data/bubu.sqlite`), log PM2 (`bubu`), dan perilaku WAHA GOWS telah selesai dilakukan dalam 4 tahap (Stage A–D) serta terverifikasi seluruhnya.
 
 ---

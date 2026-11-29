@@ -14,6 +14,7 @@ const RECOGNIZED_SLASH_COMMANDS = new Set([
   '/rangkum',
   '/reminder',
   '/polls',
+  '/events',
   '/memory',
   '/queue',
   '/usage'
@@ -333,6 +334,51 @@ async function handlePollsCommand(processor, { trimmed, msg, scope }) {
   return true;
 }
 
+function formatEventBlock(ev, timezone = 'Asia/Jakarta') {
+  const startStr = ev.startTime
+    ? formatLocalTimestamp(new Date(Number(ev.startTime) * 1000).toISOString(), timezone)
+    : '-';
+  const summary = ev.summary || { going: 0, notGoing: 0, maybe: 0, totalResponses: 0 };
+  const lines = [
+    `*${ev.name}* (${startStr})`,
+    ...(ev.locationName ? [`  Lokasi: ${ev.locationName}`] : []),
+    `  RSVP: Hadir ${summary.going || 0} | Mungkin ${summary.maybe || 0} | Tidak ${summary.notGoing || 0}`,
+    ...(ev.eventMessageId ? [`  ID: ${ev.eventMessageId}`] : [])
+  ];
+  return lines.join('\n');
+}
+
+async function handleEventsCommand(processor, { trimmed, msg, scope }) {
+  if (typeof processor.db?.listWhatsappEvents !== 'function' &&
+      typeof processor.db?.getWhatsappEventRsvps !== 'function') {
+    await processor.responseHandler.sendText('Data acara WhatsApp belum tersedia.', msg.chatId);
+    return true;
+  }
+  const timezone = processor.config?.appTimezone || 'Asia/Jakarta';
+  const parts = trimmed.split(/\s+/);
+  const eventId = parts[1] ? parts[1].trim() : '';
+  if (eventId && typeof processor.db?.getWhatsappEventRsvps === 'function') {
+    const res = processor.db.getWhatsappEventRsvps({ eventMessageId: eventId, chatId: msg.chatId, scope });
+    if (!res?.found) {
+      await processor.responseHandler.sendText(`Acara ${eventId} tidak ditemukan di chat ini.`, msg.chatId);
+      return true;
+    }
+    await processor.responseHandler.sendText(`*Detail & RSVP Acara*\n${formatEventBlock(res, timezone)}`, msg.chatId);
+    return true;
+  }
+
+  const events = typeof processor.db?.listWhatsappEvents === 'function'
+    ? (processor.db.listWhatsappEvents({ chatId: msg.chatId, scope, limit: 5 }) || [])
+    : [];
+  if (!events.length) {
+    await processor.responseHandler.sendText('Belum ada acara WhatsApp tercatat di workspace ini.', msg.chatId);
+    return true;
+  }
+  const blocks = events.map((ev) => formatEventBlock(ev, timezone));
+  await processor.responseHandler.sendText(`*Daftar & RSVP Acara*\n\n${blocks.join('\n\n')}`, msg.chatId);
+  return true;
+}
+
 async function handleSlashCommand(processor, { text, msg, senderId, owner, isGroup, scope, eventId }) {
   const trimmed = String(text || '').trim();
   const cmd = extractSlashCommand(trimmed);
@@ -344,6 +390,10 @@ async function handleSlashCommand(processor, { text, msg, senderId, owner, isGro
 
   if (cmd === '/polls') {
     return handlePollsCommand(processor, { trimmed, msg, scope });
+  }
+
+  if (cmd === '/events') {
+    return handleEventsCommand(processor, { trimmed, msg, scope });
   }
 
   if (cmd === '/approve' || cmd === '/deny') {
@@ -461,7 +511,7 @@ async function handleSlashCommand(processor, { text, msg, senderId, owner, isGro
 
   if (cmd === '/help') {
     await processor.responseHandler.sendText(
-      '*Bubu v2 — Perintah*\n/help — Bantuan\n/status — Status layanan\n/reset — Reset riwayat chat\n/rangkum — Ringkas percakapan\n/reminder 30m pesan — Reminder sekali jalan atau berulang (/reminder list|cancel)\n/polls — Lihat daftar & hasil polling chat\n/memory status|list|sync — Kelola memori workspace\n/queue status|dead|retry|prune — Kelola antrean & telemetri (owner)\n/usage [24h|7d] — Ringkasan pemakaian token & estimasi biaya (owner)\n/approvals — Lihat persetujuan tertunda (owner)\n/voice on|off|both|status|reset — Mode output\n/approve ID — Setujui tindakan\n/deny ID — Tolak tindakan',
+      '*Bubu v2 — Perintah*\n/help — Bantuan\n/status — Status layanan\n/reset — Reset riwayat chat\n/rangkum — Ringkas percakapan\n/reminder 30m pesan — Reminder sekali jalan atau berulang (/reminder list|cancel)\n/polls — Lihat daftar & hasil polling chat\n/events — Lihat daftar & RSVP acara WhatsApp\n/memory status|list|sync — Kelola memori workspace\n/queue status|dead|retry|prune — Kelola antrean & telemetri (owner)\n/usage [24h|7d] — Ringkasan pemakaian token & estimasi biaya (owner)\n/approvals — Lihat persetujuan tertunda (owner)\n/voice on|off|both|status|reset — Mode output\n/approve ID — Setujui tindakan (atau reaksi ✅)\n/deny ID — Tolak tindakan (atau reaksi ❌)',
       msg.chatId
     );
     return true;
@@ -479,6 +529,9 @@ async function handleSlashCommand(processor, { text, msg, senderId, owner, isGro
       : null;
     if (snap) {
       lines.push(`WAHA session (${snap.session}): ${snap.status}${snap.degraded ? ' [terdegradasi]' : ''}`);
+      if (snap.degraded && snap.degradedSince) {
+        lines.push(`Terdegradasi sejak: ${formatLocalTimestamp(snap.degradedSince, processor.config?.appTimezone || 'Asia/Jakarta')} (restart attempts: ${snap.restartAttempts ?? 0})`);
+      }
     }
     const botJid = snap?.botJid || processor.config?.botJid || '';
     if (botJid) {

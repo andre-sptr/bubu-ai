@@ -49,10 +49,16 @@ function createSystemTools({ db, config = null, worker = null, sessionMonitor = 
 
         const rawModels = config?.sumopod?.models || {};
         const activeModels = {};
+        const activeModelsByModel = {};
         for (const tier of ['fast', 'balanced', 'reasoning', 'coding', 'summary', 'vision']) {
           const modelId = rawModels[tier]?.id;
           if (modelId) {
-            activeModels[tier] = String(modelId);
+            const cleanId = String(modelId);
+            activeModels[tier] = cleanId;
+            if (!activeModelsByModel[cleanId]) {
+              activeModelsByModel[cleanId] = [];
+            }
+            activeModelsByModel[cleanId].push(tier);
           }
         }
 
@@ -60,6 +66,7 @@ function createSystemTools({ db, config = null, worker = null, sessionMonitor = 
           windowHours,
           telemetry,
           activeModels,
+          activeModelsByModel,
           queue: workerStats
             ? {
                 activeCount: workerStats.activeCount,

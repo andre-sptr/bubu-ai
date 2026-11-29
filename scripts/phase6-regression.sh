@@ -68,7 +68,7 @@ const processorSrc = fs.readFileSync(path.join(process.cwd(), 'src/agent/message
 assert.equal(processorSrc.includes('classifyOperationalError('), false, 'Forbidden classifyOperationalError call in MessageProcessor');
 const readmeSrc = fs.readFileSync(path.join(process.cwd(), 'README.md'), 'utf8');
 assert.equal(readmeSrc.includes('`/summary`'), false, 'Legacy /summary reference found in README.md');
-assert.equal(readmeSrc.includes('Schema Version 12'), true, 'Missing Schema Version 12 in README.md');
+assert.match(readmeSrc, /Schema Version (1[2-9]|[2-9]\d+)/, 'Missing Schema Version >= 12 in README.md');
 assert.equal(readmeSrc.includes('npm run test:phase6'), true, 'Missing npm run test:phase6 in README.md');
 
 console.log('[PASS] Phase 6 Migration v12, priority queue, /queue, backup hardening, PDF wrapping, and XLSX normalization verified');

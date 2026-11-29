@@ -1,6 +1,7 @@
 const { z } = require('../../utils/zod-loader');
 const { normalizeJid } = require('../../config/env');
 const { ResponseHandler } = require('../response-handler');
+const { parseSerializedMessageId } = require('./normalizer');
 
 const MAX_GROUP_PARTICIPANTS = 30;
 const DEGRADED_STATUSES = new Set(['FAILED', 'STOPPED', 'SCAN_QR_CODE']);
@@ -12,12 +13,9 @@ function preSendError(message) {
 function assertSameChatMessageId(messageId, expectedChatId) {
   const raw = String(messageId || '').trim();
   if (!raw) throw preSendError('Target messageId is required to send a reaction.');
-  const serializedMatch = raw.match(/^(?:true|false)_([^_]+@(?:c\.us|s\.whatsapp\.net|g\.us|lid))_[^_]+$/i);
-  if (serializedMatch) {
-    const messageChatId = normalizeJid(serializedMatch[1]);
-    if (expectedChatId && messageChatId !== normalizeJid(expectedChatId)) {
-      throw preSendError('Cannot react to a message from a different WhatsApp chat.');
-    }
+  const parsed = parseSerializedMessageId(raw);
+  if (parsed && expectedChatId && parsed.chatId !== normalizeJid(expectedChatId)) {
+    throw preSendError('Cannot react to a message from a different WhatsApp chat.');
   }
   return raw;
 }
@@ -316,13 +314,49 @@ function createWahaTools({ waha, responseHandler = null, approvalManager = null,
       }
       const participants = extractParticipantsList(participantsRaw, info);
       const participantCount = participants.length || Number(info?.size || info?.ParticipantCount || 0);
+      const bounded = participants.slice(0, MAX_GROUP_PARTICIPANTS);
+      const enrichCount = Math.min(15, bounded.length);
+      const missingForContactLookup = [];
+      for (let i = 0; i < enrichCount; i++) {
+        const p = bounded[i];
+        const localName = typeof db?.findRecentSenderName === 'function'
+          ? db.findRecentSenderName(ctx.chatId, p.id)
+          : null;
+        if (localName) {
+          p.name = localName;
+        } else if (typeof waha?.getContactInfo === 'function' && missingForContactLookup.length < 8) {
+          missingForContactLookup.push(p);
+        }
+      }
+      if (missingForContactLookup.length > 0) {
+        await Promise.all(
+          missingForContactLookup.map(async (p) => {
+            let timer = null;
+            try {
+              const contact = await Promise.race([
+                waha.getContactInfo(p.id),
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => reject(new Error('contact lookup timeout')), 2000);
+                  timer.unref?.();
+                })
+              ]);
+              const resolvedName = String(contact?.name || contact?.pushname || contact?.pushName || '').trim();
+              if (resolvedName) p.name = resolvedName.slice(0, 80);
+            } catch {
+              // Non-fatal participant name enrichment.
+            } finally {
+              clearTimeout(timer);
+            }
+          })
+        );
+      }
       return {
         groupId: info?.id?._serialized || info?.id || info?.JID || ctx.chatId,
         subject: info?.subject || info?.name || info?.Name || null,
         description: String(info?.description || info?.desc || info?.Topic || '').slice(0, 1000),
         participantCount,
         adminCount: participants.filter((p) => p.isAdmin).length,
-        participants: participants.slice(0, MAX_GROUP_PARTICIPANTS),
+        participants: bounded,
         truncated: participants.length > MAX_GROUP_PARTICIPANTS
       };
     }
@@ -512,7 +546,8 @@ function createWahaTools({ waha, responseHandler = null, approvalManager = null,
         throw preSendError('WAHA message editing is unavailable.');
       }
       const targetMessageId = assertSameChatMessageId(messageId, ctx.chatId);
-      if (/^false_/i.test(targetMessageId)) {
+      const parsedId = parseSerializedMessageId(targetMessageId);
+      if (/^false_/i.test(targetMessageId) || parsedId?.fromMe === false) {
         throw preSendError('Bubu can only edit its own outbound messages.');
       }
       if (db && typeof db.isBotOutboundMessage === 'function' && !/^true_/i.test(targetMessageId)) {
@@ -562,7 +597,8 @@ function createWahaTools({ waha, responseHandler = null, approvalManager = null,
         throw preSendError('WAHA message deletion is unavailable.');
       }
       const targetMessageId = assertSameChatMessageId(messageId, ctx.chatId);
-      if (/^false_/i.test(targetMessageId)) {
+      const parsedId = parseSerializedMessageId(targetMessageId);
+      if (/^false_/i.test(targetMessageId) || parsedId?.fromMe === false) {
         throw preSendError('Bubu can only delete its own outbound messages.');
       }
       if (db && typeof db.isBotOutboundMessage === 'function' && !/^true_/i.test(targetMessageId)) {
@@ -818,4 +854,4 @@ function createWahaTools({ waha, responseHandler = null, approvalManager = null,
   return tools;
 }
 
-module.exports = { createWahaTools };
+module.exports = { createWahaTools, assertSameChatMessageId };

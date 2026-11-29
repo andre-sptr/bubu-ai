@@ -29,7 +29,7 @@ test('uses benchmark-informed model defaults without model validation flags', ()
     WAHA_SESSION: 'default',
     OWNER_JID: '628123@c.us'
   });
-  assert.equal(c.sumopod.models.fast.id, 'deepseek-flash');
+  assert.equal(c.sumopod.models.fast.id, 'gemini/gemini-3.5-flash-lite');
   assert.equal(c.sumopod.models.fast.supportsVision, false);
   assert.equal(c.sumopod.models.balanced.id, 'deepseek-v4-pro');
   assert.equal(c.sumopod.models.balanced.supportsVision, false);
@@ -242,4 +242,12 @@ test('parsePositiveInt and loadConfig never produce NaN on invalid numeric env v
   assert.equal(c.agent.messageRateLimit, 10);
   assert.equal(c.agent.messageRateWindowMs, 60000);
   assert.equal(c.agent.approvalTtlMinutes, 5);
+  assert.equal(c.agent.asyncMemoryCapture, true);
+  assert.equal(loadConfig({
+    SUMOPOD_API_KEY: 'key',
+    WAHA_BASE_URL: 'http://localhost:3000',
+    WAHA_SESSION: 'default',
+    OWNER_JID: '628123456789',
+    AGENT_ASYNC_MEMORY_CAPTURE: 'false'
+  }).agent.asyncMemoryCapture, false);
 });

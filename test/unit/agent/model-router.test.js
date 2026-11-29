@@ -100,3 +100,10 @@ test('short thank-you and acknowledgement messages route to fast greeting tier w
   assert.notEqual(classifyTask('Oke, tolong buatkan laporan PDF sekarang'), 'greeting');
   assert.notEqual(classifyTask('Makasih, sekarang carikan harga server terbaru'), 'greeting');
 });
+
+test('single-step tool directives classify into tool_action', () => {
+  assert.equal(classifyTask('Tolong carikan info terbaru tentang Node.js 24 LTS di web dong'), 'tool_action');
+  assert.equal(classifyTask('Coba cari kontak bernama Budi, terus buatkan polling di chat ini'), 'tool_action');
+  assert.equal(classifyTask('Bubu, cek pemakaian token dan status sistem kamu dong.'), 'tool_action');
+  assert.equal(classifyTask('Tolong buatkan undangan acara WhatsApp untuk besok di Zoom.'), 'tool_action');
+});

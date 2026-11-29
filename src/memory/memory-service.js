@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 
-const DURABLE_SIGNAL = /\b(ingat|remember|catat|simpan|preferensi|saya suka|saya tidak suka|mulai sekarang|ke depannya|proyek|sedang mengerjakan|rencana saya|tujuan saya|target saya|fokus saya|jangan lupa|nama saya|panggil saya|saya tinggal|pekerjaan saya|kerja saya|saya bekerja|saya kuliah|saya sedang kuliah|jurusan saya|kampus saya|hobi saya|ulang tahun|zona waktu|timezone|my name is|call me|i prefer|i like|i dislike|i live in|i work|i am working on|my goal|my project)\b/i;
+const DURABLE_SIGNAL = /\b(ingat|remember|catat|simpan|preferensi|saya suka|aku suka|saya tidak suka|aku tidak suka|aku nggak suka|(?:saya|aku)\s+alergi|mulai sekarang|ke depannya|proyek\s+(?:saya|aku|kami|kita|baru|ini\s+adalah)|(?:sedang|lagi)\s+(?:mengerjakan|ngerjain)|rencana saya|tujuan saya|target saya|fokus saya|jangan lupa|nama saya|panggil saya|saya tinggal|pekerjaan saya|kerja saya|saya bekerja|saya kuliah|saya sedang kuliah|jurusan saya|kampus saya|hobi saya|ulang tahun|zona waktu|timezone|my name is|call me|i prefer|i like|i dislike|i live in|i work|i am working on|my goal|my project)\b/i;
 
 function extractJsonObject(raw) {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
@@ -214,7 +214,10 @@ class MemoryService {
   }
 
   async captureFromTurn({ scope, ownerId = null, chatId = null, userText, assistantText, sourceEventId }) {
-    if (!sourceEventId || !DURABLE_SIGNAL.test(userText) || this.db.hasMemoryExtraction(sourceEventId)) {
+    const isGroupQuestionOnly = scope === 'group' &&
+      /\?\s*$/.test(String(userText || '').trim()) &&
+      !/\b(ingat|remember|catat|simpan|keputusan|sepakat)\b/i.test(String(userText || ''));
+    if (!sourceEventId || isGroupQuestionOnly || !DURABLE_SIGNAL.test(userText) || this.db.hasMemoryExtraction(sourceEventId)) {
       return { captured: 0, skipped: true };
     }
 
@@ -235,20 +238,21 @@ class MemoryService {
       selected = this.router.select('simple_question');
       const controller = new AbortController();
       let timer;
+      let chatPromise;
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
+          chatPromise?.catch(() => {});
           controller.abort();
           reject(new Error('Memory extraction timed out'));
-        }, 25000);
+        }, 15000);
         timer.unref?.();
       });
       let response;
       try {
-        response = await Promise.race([
-          this.provider.chat({
-            model: selected.model,
-            maxTokens: 2048,
-            signal: controller.signal,
+        chatPromise = this.provider.chat({
+          model: selected.model,
+          maxTokens: 512,
+          signal: controller.signal,
             messages: [
               {
                 role: 'system',
@@ -259,7 +263,10 @@ class MemoryService {
                 content: `User message:\n${String(userText).slice(0, 4000)}\nAssistant response:\n${String(assistantText || '').slice(0, 2000)}${existingBrief.length ? `\nExisting workspace memories:\n${JSON.stringify(existingBrief).slice(0, 2000)}` : ''}`
               }
             ]
-          }),
+        });
+        chatPromise.catch(() => {});
+        response = await Promise.race([
+          chatPromise,
           timeoutPromise
         ]);
       } finally {

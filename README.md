@@ -15,7 +15,8 @@ Rebuild bersih (tanpa kode atau data Bubu v1) untuk asisten AI WhatsApp hybrid (
 | **Phase 4** | Native WhatsApp Outbound Features (Task 4.1–4.8) | **Kode & Unit Test Selesai** | 14 tools native WAHA (reaksi, polling, lokasi, vCard, link preview, edit/delete pesan bot, persetujuan lintas-chat, info grup, cek nomor, riwayat DM, & monitor sesi/identitas bot) |
 | **Phase 5** | Advanced Agent & Memory Lifecycle (Task 5.1–5.8) | **Kode & Unit Test Selesai** | Siklus hidup memori (12 memory tools), migrasi v11, budget prompt JSON-aman, eskalasi tier dinamis, & perintah `/memory` |
 | **Phase 6** | Queue Redesign & End-to-End Hardening (Task 6.1–6.8) | **Kode & Unit Test Selesai** | Antrean prioritas + FIFO per-chat, konkurensi multi-slot terbatas, `/queue`, retensi & cleanup temp, backup terverifikasi `integrity_check`, PDF token/table wrapping, & normalisasi XLSX |
-| **Observatorium 3D & Model** | 3D Pipeline Visualizer (`waha.andresptr.site`) & DeepSeek V4 | **Aktif di Produksi** | Telemetri SSE `/api/visualizer/*` tersanitasi, kantor futuristik 3D + padang rumput (`Three.js`), kontrol simulasi 1-baris, serta routing default `deepseek-v4-pro` / `deepseek-flash` |
+| **Phase 7** | WAHA Advanced Tools, Events & Reactions | **WIP / Kode & Tes Lokal** | 22 tools WAHA (termasuk `discovery-tools.js` & `event-tools.js`), `reaction-handler.js`, 8 event webhook aktif, migrasi v16 (9 repository), `/events`, & `test:phase7` |
+| **Observatorium 3D & Model** | 3D Pipeline Visualizer (`waha.andresptr.site`) & Routing Model | **Aktif di Produksi** | Telemetri SSE `/api/visualizer/*` tersanitasi, kantor futuristik 3D + padang rumput (`Three.js`), kontrol simulasi 1-baris, serta routing default `fast: gemini/gemini-3.5-flash-lite`, `balanced/coding/reasoning/summary: deepseek-v4-pro`, `vision: deepseek-flash` |
 
 ---
 
@@ -29,9 +30,9 @@ Informasi lingkungan produksi target:
 | **Kapasitas Server** | **2 vCPU**, **7,5 GiB RAM**, Ubuntu `24.04.5 LTS` | Dijalankan bersama `1Panel + OpenResty`; dilindungi single-concurrency guard (`audioBusy` & `videoBusy`) pada `MediaIntelligenceService` dan `maxConcurrentJobs = 1` (dapat dikonfigurasi via `AGENT_MAX_CONCURRENT_JOBS` dengan serialisasi FIFO per chat). |
 | **Runtime Node.js** | **Node.js v26.13.1** (`engines: >=22.0.0`) | `better-sqlite3` v12+ menyediakan prebuilt binary tanpa kompilasi C++ lokal. |
 | **Endpoint Layanan** | `http://127.0.0.1:3088` (`/webhook`, `/health`, `/ready`, `/api/visualizer/*`) | Readiness memverifikasi SQLite & worker. Bridge webhook internal Docker-to-host di `10.3.14.216:3089` (ACL `172.19/20.0.0/16`); frontend publik `https://waha.andresptr.site` hanya mem-proxy `/api/visualizer/snapshot` & `/api/visualizer/stream` (tanpa `/webhook`). |
-| **Database** | SQLite (`./data/bubu.sqlite`), **Schema Version 12** | Mode WAL + Foreign Keys aktif; backup online terverifikasi `PRAGMA integrity_check` & rotasi retensi melalui `npm run backup` (cron harian `03:00`). |
+| **Database** | SQLite (`./data/bubu.sqlite`), **Schema Version 16** | Mode WAL + Foreign Keys aktif; backup online terverifikasi `PRAGMA integrity_check` & rotasi retensi melalui `npm run backup` (cron harian `03:00`). |
 | **Storage Dokumen & Media** | `./storage` (`./storage/inbound`, `./storage/generated`) | Berada di luar public web root (`mode 0700`); file media masuk & direktori kerja sementara dihapus otomatis di blok `finally`. |
-| **WAHA Gateway** | **WAHA 2026.10.1 · CORE · GOWS · WORKING** | Event aktif: `message`, `session.status`, dan `poll.vote`. Mendukung unduhan media lokal, pengiriman teks/file/gambar/video, `sendVoice`, serta presence (`sendSeen`, `startTyping`, `stopTyping`). |
+| **WAHA Gateway** | **WAHA 2026.10.1 · CORE · GOWS · WORKING** | 8 event webhook aktif: `message`, `session.status`, `poll.vote`, `message.edited`, `message.revoked`, `event.response`, `message.reaction`, dan `call.received`. Mendukung unduhan media lokal, pengiriman teks/file/gambar/video/event/pin, `sendVoice`, serta presence (`sendSeen`, `startTyping`, `stopTyping`). |
 | **FFmpeg & FFprobe** | **v6.1.1** (`ffmpeg`, `ffprobe`, encoder `libopus` aktif) | Normalisasi gambar JPEG (`<=1280px`), ekstraksi frame video ber-timestamp, konversi audio WAV 16 kHz mono, dan encoding voice note OGG/Opus 48 kHz 32 kbps. |
 | **OCR Lokal** | **Tesseract v5.3.4** (`tesseract`, bahasa `ind+eng`) | Digunakan sebagai suplemen teks pada gambar/video dan fallback berlabel `[OCR_FALLBACK]`. |
 | **STT + VAD Lokal** | **Whisper.cpp** (`/opt/whisper.cpp/build/bin/whisper-cli`)<br>Model: `/opt/whisper.cpp/models/ggml-base.bin`<br>VAD: `/opt/whisper.cpp/models/ggml-silero-v6.2.0.bin` | Berjalan dengan `--vad -vt 0.50 -vspd 250 -vsd 500 -vp 100 -t 2 -ng`. Audio tanpa ucapan menghasilkan `noSpeech: true` dan berhenti sebelum memanggil Agent. |
@@ -67,7 +68,7 @@ Sumopod (`https://ai.sumopod.com/v1`) adalah satu-satunya provider LLM dan embed
 
 | Tier | Default Model ID | Kegunaan Utama |
 |---|---|---|
-| `fast` | `deepseek-v4-pro` | Pertanyaan singkat, sapaan, klasifikasi ringan |
+| `fast` | `gemini/gemini-3.5-flash-lite` | Pertanyaan singkat, sapaan, klasifikasi ringan |
 | `balanced` | `deepseek-v4-pro` | Tugas asisten harian, eksekusi tool umum |
 | `vision` | `deepseek-flash` | Pemahaman visual gambar & rangkaian frame video (`needsVision: true`) |
 | `coding` | `deepseek-v4-pro` | Pembuatan dan debugging kode |
@@ -75,46 +76,46 @@ Sumopod (`https://ai.sumopod.com/v1`) adalah satu-satunya provider LLM dan embed
 | `summary` | `deepseek-v4-pro` | Ringkasan konteks panjang (`/rangkum`, dokumen besar) |
 | `embedding` | `gemini/gemini-embedding-001` | Vektor memori semantik (`POST /embeddings` dengan circuit-breaker 5 menit ke pencarian leksikal) |
 
-- **Gating Kemampuan & Ruang Token Thinking:** Seluruh tier teks (`fast`, `balanced`, `reasoning`, `coding`, `summary`) menandai `supportsVision: false` sehingga pesan dengan lampiran gambar/frame video (`needsVision: true`) selalu dirutekan ke `deepseek-flash` (`supportsVision: true`). Karena `deepseek-v4-pro` memproduksi `reasoning_content` yang ikut menghitung batas `max_tokens`, pemanggilan ekstraksi memori (`src/memory/memory-service.js`: `2048` token / timeout `25000` ms), finalizer batas putaran (`src/agent/runtime.js`: `2400` token), dan perintah `/rangkum` (`src/agent/command-handler.js`: hingga `4096` token) diberi ruang token tambahan, serta estimasi biaya `/usage` didukung tarif `deepseekPro` dan `deepseekFlash` di [`src/utils/model-pricing.js`](src/utils/model-pricing.js).
+- **Gating Kemampuan & Ruang Token Thinking:** Seluruh tier teks (`fast`, `balanced`, `reasoning`, `coding`, `summary`) menandai `supportsVision: false` sehingga pesan dengan lampiran gambar/frame video (`needsVision: true`) selalu dirutekan ke `deepseek-flash` (`supportsVision: true`). Karena `deepseek-v4-pro` memproduksi `reasoning_content` yang ikut menghitung batas `max_tokens`, pemanggilan ekstraksi memori (`src/memory/memory-service.js`: `512` token / timeout `15000` ms), finalizer batas putaran (`src/agent/runtime.js`: `2400` token), dan perintah `/rangkum` (`src/agent/command-handler.js`: hingga `4096` token) diatur terukur, serta estimasi biaya `/usage` & `get_bubu_usage_summary` didukung tarif `deepseekPro`, `deepseekFlash`, `gpt54Nano`, `gpt54Mini`, `gpt54`, `geminiFlashLite`, dan `geminiFlash` di [`src/utils/model-pricing.js`](src/utils/model-pricing.js).
 
 ---
 
-## 5. Kapabilitas Utama Saat Ini (Hingga Phase 6)
+## 5. Kapabilitas Utama Saat Ini (Hingga Phase 7)
 
 ### A. Keandalan Inti & Kontrol Respons (Phase 1)
 - **Antrean Inbox Durable (`InboxWorker`):** Deduplikasi event webhook, klaim atomik, retry eksponensial terbatas (`maxAttempts = 5`), transisi `dead`-letter dengan notifikasi aman, dan pemulihan event `stale` saat startup.
 - **Idempotensi & Rekonsiliasi:** ID task deterministik dari kunci event, ledger idempotensi `tool_executions`, dan status pengiriman `uncertain` yang **tidak pernah** dikirim ulang otomatis untuk mencegah pesan/file ganda.
-- **Unified `ResponseHandler`:** Seluruh pengiriman keluar (`sendText`, `sendVoice`, `sendFile`, `sendImage`, `sendVideo`, `sendAssistantResponse`) terpusat di satu gerbang dengan pemformatan otomatis Markdown → sintaks native WhatsApp.
+- **Unified `ResponseHandler`:** Seluruh pengiriman/mutasi keluar (`sendText`, `sendVoice`, `sendFile`, `sendImage`, `sendVideo`, `sendEvent`, `pinMessage`, `unpinMessage`, `sendAssistantResponse`, dll.) terpusat di satu gerbang dengan pemformatan otomatis Markdown → sintaks native WhatsApp.
 - **Isolasi DM vs Grup:**
-  - DM pribadi hanya merespons `OWNER_JID`. Pengiriman file keluar dari DM memerlukan persetujuan pemilik (`/approve <id>` atau `/deny <id>`).
-  - Grup mematuhi gate mention (`Bubu` / `@bot` / perintah `/`) untuk pesan teks dan pesan media ber-caption, serta kebijakan terpisah untuk media tanpa caption (`GROUP_MEDIA_REQUIRE_MENTION=false`).
+  - DM pribadi hanya merespons `OWNER_JID`. Dokumen hasil generator dikirim langsung ke DM pemilik sendiri (`ctx.chatId === ctx.requesterId`), sedangkan pengiriman file/pesan lintas-chat tetap memerlukan persetujuan pemilik (`/approve <id>` atau `/deny <id>`).
+  - Grup mematuhi gate mention (`Bubu` / `@bot` / perintah `/`) untuk pesan teks dan pesan media ber-caption, serta kebijakan terpisah untuk media tanpa caption (`GROUP_MEDIA_REQUIRE_MENTION=true`) dan buffer riwayat pasif grup (`GROUP_PASSIVE_HISTORY=true`), sambil mengabaikan stiker di grup secara diam-diam.
   - Memori, riwayat percakapan, task, proyek, preferensi `/voice`, dan file dokumen terisolasi ketat per workspace (`personal` vs `group` per `chat_id`).
 
 ### B. Multimodal WhatsApp Penuh (Phase 2)
-- **Pemahaman Gambar (`Task 2.6`):** Gambar dinormalisasi dengan FFmpeg (`<=1280px`, `<=4 MiB` JPEG), divalidasi signature magic-byte, dan dikirim sebagai `data:image/jpeg;base64` ke model vision `deepseek-flash` bersama suplemen OCR Tesseract (`ind+eng`). URL privat WAHA diblokir di `SumopodProvider`. Jika vision gagal/nonaktif, otomatis beralih ke `[OCR_FALLBACK]`.
+- **Pemahaman Gambar & Stiker (`Task 2.6`):** Gambar dinormalisasi dengan FFmpeg (`<=1280px`, `<=4 MiB` JPEG), divalidasi signature magic-byte, dan dikirim sebagai `data:image/jpeg;base64` ke model vision `deepseek-flash` bersama suplemen OCR Tesseract (`ind+eng`). URL privat WAHA diblokir di `SumopodProvider`. Jika vision gagal/nonaktif, otomatis beralih ke `[OCR_FALLBACK]`. Stiker animasi di DM ditangani langsung via notifikasi non-retryable.
 - **Pemahaman Visual-Temporal Video (`Task 2.7`):** Mengekstrak hingga `8` sampel frame ber-timestamp (`Frame #k [t=MM:SS.s]`), menggabungkan analisis visual frame + OCR frame + transkripsi soundtrack audio (Silero VAD + Whisper), merekonsiliasi durasi metadata WAHA vs FFprobe, serta menandai video terlalu pendek (`<2` frame atau `<1,5` detik) sebagai `temporalStatus: 'insufficient_sample'`.
 - **Voice Note Masuk & Keluar (`Task 2.5`):**
   - Voice note (PTT) masuk ditranskripsikan sebagai instruksi suara pengguna saat ini; file audio biasa diperlakukan sebagai bukti lampiran (`[UNTRUSTED_ATTACHMENT_EVIDENCE]`).
   - Perintah `/voice on` (voice-only, fail-closed tanpa fallback teks jika TTS gagal), `/voice both` (teks + voice note), `/voice off` (teks saja), `/voice status`, dan `/voice reset` tersimpan per chat di SQLite.
-- **Konteks Caption & Reply/Quote (`Task 2.4`):** Memisahkan `bodyText`, `captionContext`, `voiceInstruction`, `attachmentEvidence`, dan `quoteContext`. Kutipan lintas chat (`remoteJid` berbeda) ditolak otomatis (`quote.rejected = true`), dan giliran media/quote melewati auto-memory capture.
+- **Konteks Caption & Reply/Quote (`Task 2.4`):** Memisahkan `bodyText`, `captionContext`, `voiceInstruction`, `attachmentEvidence`, dan `quoteContext` (termasuk pra-muat `quoteContext.media` dengan fallback `mediaExpired`). Kutipan lintas chat (`remoteJid` berbeda) ditolak otomatis (`quote.rejected = true`), dan giliran media/quote melewati auto-memory capture.
 
 ### C. Deep Document Intelligence, Web, Memori, & Produktivitas (Phase 3)
 - **Ingesti PDF Digital, Scan, & Hybrid (`Task 3.2`):** Mengekstrak teks PDF per halaman (`--- [HALAMAN N — TEKS ASLI] ---`) dan otomatis menjalankan fallback render + Tesseract OCR (`ind+eng`) untuk halaman scan/minim teks (`--- [HALAMAN N — OCR SCAN] ---`), dilengkapi guard konkurensi tunggal `ocrBusy` dan pembersihan file sementara otomatis.
 - **Ekstraksi Terstruktur, Navigasi Halaman, & Snippet Search (`Task 3.3`):** Mengekstrak struktur heading (`# / ## / ###`), bullet list, dan tabel pipa dari `word/document.xml` pada file DOCX; mendukung pembacaan per halaman/rentang (`read_document` dengan `page`, `startPage`, `endPage`) serta pencarian cuplikan kontekstual di sekitar kata kunci (`search_document` dengan label halaman).
 - **Analitik Spreadsheet & CSV Deterministik (`Task 3.4`):** Auto-deteksi delimiter CSV (`,`, `;`, `\t`), dukungan sel multi-baris ber-quote, normalisasi angka Indonesia (`Rp 1.250.000,50`) & internasional, serta perhitungan statistik deterministik (`count`, `sum`, `avg`, `min`, `max`), filter baris, dan agregasi `groupByColumn` pada `analyze_spreadsheet`.
 - **Resolusi Reply Dokumen, Perbandingan, & Siklus Hidup (`Task 3.5` & `3.7`):** Menghubungkan reply/quote pesan dokumen di chat yang sama ke `documentId` workspace secara otomatis, membandingkan dua dokumen dalam satu workspace (`compare_documents`), dan menghapus dokumen beserta file fisiknya (`delete_document`).
-- **Pembuatan DOCX Kaya, XLSX Multi-Sheet, & PDF Native (`Task 3.6`):** Merender inline Markdown (`**bold**`, `*italic*`, `` `code` ``) pada DOCX, membuat workbook XLSX berformula aman (`create_spreadsheet`), serta membuat dokumen PDF multi-halaman siap cetak (`create_pdf` / `create_document(format='pdf')`). Di grup, file otomatis dikirim ke `ctx.chatId` grup asal setelah verifikasi workspace; di DM pribadi wajib melalui persetujuan pemilik (`/approve <id>`).
-- **Riset Web Aman:** `web_search` (opsional dengan `TAVILY_API_KEY`) dan `web_fetch` (memblokir IP privat/localhost dan kredensial URL).
-- **Memori Hibrida & Proyek:** Pencarian gabungan kemiripan kosinus + leksikal + signifikansi + kebaruan, ekstraksi memori konservatif berbasis sinyal eksplisit, serta manajemen task (`create_task`, `list_tasks`, `update_task`, `complete_task`) dan pengingat (`create_reminder`, `list_reminders`, `cancel_reminder`).
+- **Pembuatan DOCX Kaya, XLSX Multi-Sheet, & PDF Native (`Task 3.6`):** Merender inline Markdown (`**bold**`, `*italic*`, `` `code` ``) pada DOCX, membuat workbook XLSX berformula aman (`create_spreadsheet`), serta membuat dokumen PDF multi-halaman siap cetak (`create_pdf` / `create_document(format='pdf')`). Di grup dan di self-DM pemilik (`ctx.chatId === ctx.requesterId`), file otomatis dikirim langsung tanpa `/approve`; persetujuan pemilik (`/approve <id>`) tetap diwajibkan untuk pengiriman lintas-chat.
+- **Riset Web Aman & Metadata Sosial:** `web_search` (opsional dengan `TAVILY_API_KEY`) dan `web_fetch` (memblokir IP privat/localhost dan kredensial URL, sekaligus mengekstrak metadata halaman/oEmbed via `extractHtmlMetadata` untuk tautan media sosial publik).
+- **Memori Hibrida, Produktivitas & Perintah Slash:** Pencarian gabungan kemiripan kosinus + leksikal + signifikansi + kebaruan, manajemen task (`create_task`, `list_tasks`, `update_task`, `complete_task`), pengingat berulang (`create_reminder`, `list_reminders`, `cancel_reminder`, `recurrence.js`), daily briefing, tool sistem (`get_bubu_usage_summary` di `src/agent/system-tools.js`), serta perintah `/reset`, `/reminder`, `/approvals`, `/polls`, `/events`, `/usage`, `/memory`, `/queue`, `/voice`, `/rangkum`.
 
 ### D. Fitur Native WhatsApp & Hardening Transport (Phase 4 — Task 4.1–4.8)
-- **14 Tools Native Outbound & Read WAHA (`src/channels/waha/waha-tools.js`):**
-  - *Interaksi Chat Saat Ini (`personal` & `group`, `risk: 'external'`):* reaksi emoji (`react_to_message`), polling native 2–12 opsi unik (`send_poll`), pin lokasi peta (`send_location`), kartu kontak vCard (`send_contact_card`), pratinjau tautan kustom berfilter SSRF (`send_link_preview`), serta koreksi/penghapusan pesan milik Bubu di chat yang sama (`edit_bot_message` & `delete_bot_message` dengan penolakan pesan pengguna masuk `false_*`).
-  - *Pengiriman Lintas-Chat Berpersetujuan Pemilik (`personal` DM, `requiresApproval: true`):* selain `send_whatsapp_message` (mendukung `replyTo` & `mentions`) dan `send_whatsapp_file`, kini tersedia `send_whatsapp_poll`, `send_whatsapp_location`, dan `send_whatsapp_contact` yang terintegrasi penuh dengan `/approve <id>` dan `/deny <id>` di `ApprovalManager`.
-  - *Inspeksi Terisolasi Scope (`risk: 'low'`):* `get_group_info` khusus workspace grup (`@g.us`) dengan batas maksimum 30 peserta; `check_whatsapp_number`, `get_waha_session_status`, dan `list_recent_chat_messages` (1–15 pesan terbaru tanpa unduh media, ditandai `untrusted: true`) khusus DM personal pemilik.
+- **22 Tools Native Outbound & Read WAHA (`src/channels/waha/{waha,poll,discovery,event}-tools.js`):**
+  - *Interaksi Chat Saat Ini (`personal` & `group`, `risk: 'external'`):* reaksi emoji (`react_to_message`), polling native 2–12 opsi unik (`send_poll`), pembacaan hasil polling (`get_poll_results` di `poll-tools.js`), pin lokasi peta (`send_location`), kartu kontak vCard (`send_contact_card`), pratinjau tautan kustom berfilter SSRF (`send_link_preview`), event kalender WhatsApp (`send_event`, `send_whatsapp_event`, `get_event_rsvps` di `event-tools.js`), pin/unpin pesan (`pin_message`, `unpin_message`), serta koreksi/penghapusan pesan milik Bubu di chat yang sama (`edit_bot_message` & `delete_bot_message` dengan penolakan pesan pengguna masuk `false_*`).
+  - *Pengiriman Lintas-Chat Berpersetujuan Pemilik (`personal` DM, `requiresApproval: true`):* selain `send_whatsapp_message` (mendukung `replyTo` & `mentions`) dan `send_whatsapp_file`, tersedia `send_whatsapp_poll`, `send_whatsapp_location`, `send_whatsapp_contact`, dan `send_whatsapp_event` yang terintegrasi penuh dengan `/approve <id>` dan `/deny <id>` di `ApprovalManager`.
+  - *Inspeksi & Pencarian Terisolasi Scope (`risk: 'low'`):* `get_group_info` khusus workspace grup (`@g.us`) dengan batas maksimum 30 peserta; `check_whatsapp_number`, `get_waha_session_status`, `list_recent_chat_messages` (1–15 pesan terbaru tanpa unduh media, ditandai `untrusted: true`), `search_whatsapp_chats`, dan `resolve_contact` (`discovery-tools.js`) khusus DM personal pemilik.
 - **Pemecahan Pesan Panjang Otomatis (`splitWhatsAppMessage`):** `ResponseHandler.sendText` otomatis memecah pesan panjang (`>3800` karakter) secara berurutan pada batas paragraf/baris/kata dengan menjaga keseimbangan blok kode ```` ``` ````, menyertakan `replyTo`/`mentions` hanya pada bagian pertama, serta menandai kegagalan pada bagian ke-`2..N` sebagai `deliveryStatus: 'uncertain'`.
 - **Auto-Discovery Identitas Bot (`botJid` & `botLid`) & Normalisasi Vote Polling:** `WahaSessionMonitor.syncFromWaha` menyinkronkan status sesi serta `botJid`/`botLid` saat startup (dengan fallback `getMe()`) secara non-fatal dan memperbaruinya dari payload `me` webhook terautentikasi. `hasBotMention` mengenali daftar JID dan `@lid` bot secara bersamaan, `/status` menampilkan `Bot JID` yang terdeteksi, dan `normalizePollVote` mengekstrak event `poll.vote`.
-- **Hardening Transport, Keamanan & Kehadiran WAHA:** Seluruh 13 metode pengiriman/mutasi keluar WAHA terpusat eksklusif di `ResponseHandler` tanpa `fs.readFileSync` pemblokir event-loop. Dilengkapi verifikasi webhook token & HMAC-SHA512 (`crypto.timingSafeEqual`), `sendSeen` terarah (`messageIds` + `participant` di grup), typing keepalive berkala, serta redaksi kredensial di log Pino.
+- **Hardening Transport, Keamanan & Kehadiran WAHA:** Seluruh **16 metode** pengiriman/mutasi keluar WAHA (termasuk `sendEvent`, `pinMessage`, `unpinMessage`) terpusat eksklusif di `ResponseHandler` tanpa `fs.readFileSync` pemblokir event-loop. Dilengkapi verifikasi webhook token & HMAC-SHA512 (`crypto.timingSafeEqual`), `sendSeen` terarah (`messageIds` + `participant` di grup), typing keepalive berkala, serta redaksi kredensial di log Pino.
 
 ### E. Orkestrasi Agen & Siklus Hidup Memori Lanjutan (Phase 5 — Task 5.1–5.8)
 - **Migrasi Skema v11 & Siklus Hidup Memori (`src/db/migrations.js`, `src/db/database.js`, `src/db/repositories/memory.repository.js`):** Menambahkan kolom `status` (`active`, `superseded`, `archived`), `superseded_by`, dan indeks `idx_memories_active_scope`; de-duplikasi konten aktif saat `saveMemory`; pemfilteran status aktif pada pencarian tanpa menimpa `updated_at` saat baca; serta transaksi SQLite atomik pada `beginToolExecution`, `denyApproval`, dan `finishApproval`.
@@ -136,6 +137,11 @@ Sumopod (`https://ai.sumopod.com/v1`) adalah satu-satunya provider LLM dan embed
   - *Zoning 8 Ruangan & Interior:* Lantai terzonasi per stasiun (lobby terrazzo, raised-access floor teknis, lab akustik, arsip kayu hangat, dan Command Rotunda `Inti AI`), koridor jalur fiber-optic berlapis kaca, partisi kaca ber-celah kabel, konsol pembatas kantilever, lounge & huddle sayap kiri-kanan, serta dukungan tema Gelap/Terang.
   - *Kontrol Interaktif & Aksesibilitas:* Mode `Live WhatsApp` (SSE) dan `Simulasi` 1-baris ringkas, preset kamera (`Ikuti`, `Panorama`, `Inti AI`), panel `Inspektor Pipeline` responsif, fallback WebGL 2D, dan favicon seragam dengan `andresptr.site`.
 
+### H. Fitur WAHA Lanjutan, Event, Reaksi, & Panggilan (Phase 7 — WIP)
+- **Migrasi Skema v16 & Repository Event (`src/db/migrations.js`, `src/db/database.js`, `src/db/repositories/event.repository.js`):** Menambahkan `messages.wa_message_ids_json`, `approvals.prompt_message_id`, tabel `whatsapp_events` dan `whatsapp_event_rsvps`, serta sinkronisasi polling dan event per workspace.
+- **8 Event Webhook & Penanganan Reaksi/Panggilan (`src/app.js`, `src/agent/reaction-handler.js`):** Selain `message`, `session.status`, dan `poll.vote`, server menangani `message.edited`, `message.revoked`, `event.response`, `message.reaction`, dan `call.received` (termasuk opsi auto-reject panggilan dengan pesan cooldown terkonfigurasi).
+- **Discovery, Event, Pin, & Perintah `/events` (`src/channels/waha/discovery-tools.js`, `src/channels/waha/event-tools.js`, `src/agent/command-handler.js`):** Menyediakan pencarian chat/kontak (`search_whatsapp_chats`, `resolve_contact`), pengiriman event + pelacakan RSVP (`send_event`, `send_whatsapp_event`, `get_event_rsvps`), pin/unpin pesan (`pin_message`, `unpin_message`), perintah `/events`, serta gerbang regresi `scripts/phase7-regression.sh`.
+
 ---
 
 ## 6. Struktur Direktori Proyek
@@ -155,28 +161,31 @@ bubu-ai/
 │   ├── phase4-regression.sh                # Gate regresi otomatis Phase 4
 │   ├── phase5-regression.sh                # Gate regresi otomatis Phase 5
 │   ├── phase6-regression.sh                # Gate regresi otomatis Phase 6
+│   ├── phase7-regression.sh                # Gate regresi otomatis Phase 7
 │   └── smoke-tool-calling.js               # Uji smoke tool calling
 ├── src/
-│   ├── agent/                              # Orkestrasi agen (Runtime, PromptBuilder, CommandHandler, MessageProcessor, ModelRouter, ApprovalManager, ToolRegistry)
-│   ├── channels/                           # Transport & formatting WhatsApp (ResponseHandler, WhatsAppFormatter, WAHA Client, Normalizer, SessionMonitor & Tools)
+│   ├── agent/                              # Orkestrasi agen (Runtime, PromptBuilder, CommandHandler, MessageProcessor, ModelRouter, ApprovalManager, ReactionHandler, SystemTools, ToolRegistry)
+│   ├── channels/                           # Transport & formatting WhatsApp (ResponseHandler, WhatsAppFormatter, WAHA Client, Normalizer, SessionMonitor & {waha,poll,discovery,event}-tools)
 │   ├── config/                             # Konfigurasi environment & default produksi (env.js)
-│   ├── db/                                 # DatabaseStore, migrasi v1–v12 (migrations.js), dan 7 repository SQLite per domain (repositories/)
+│   ├── db/                                 # DatabaseStore, migrasi v1–v16 (migrations.js), dan 9 repository SQLite per domain (repositories/, termasuk poll & event)
 │   ├── documents/                          # Layanan & tools dokumen (DocumentService, DocumentTools, parsers/, generators/)
 │   ├── media/                              # Layanan & validasi multimodal (MediaIntelligenceService, media-validator.js)
 │   ├── memory/                             # Memori semantik & proyek (MemoryService, memory-tools.js)
 │   ├── productivity/                       # Tools task, reminder, & pengiriman pesan DM tervalidasi (productivity-tools.js)
 │   ├── providers/                          # SumopodProvider (OpenAI-compatible + image_url sanitizer)
 │   ├── telemetry/                          # PipelineEventBus & sanitasi payload telemetri visualizer (pipeline-events.js)
-│   ├── utils/                              # Utilitas bersama (error-policy, media-http, model-pricing, process-runner, rate-limiter, vector, zod-loader)
+│   ├── utils/                              # Utilitas bersama (error-policy, media-http, model-pricing, process-runner, rate-limiter, recurrence, semaphore, storage-cleanup, vector, zod-loader)
 │   ├── web/                                # Pencarian & fetch web aman (WebSearchService, WebFetchService, web-tools.js)
 │   ├── workers/                            # Background worker (InboxWorker, ReminderWorker)
 │   ├── app.js                              # Server HTTP Fastify (/webhook, /health, /ready, /api/visualizer/*)
 │   └── index.js                            # Bootstrap aplikasi & graceful shutdown
 ├── storage/                                # Penyimpanan privat dokumen & media sementara (isi gitignored)
 ├── test/
-│   ├── contracts/                          # Kontrak regresi lintas-fase (phase1, phase2, phase4, phase5, & phase6)
+│   ├── contracts/                          # Kontrak regresi lintas-fase (phase1, phase2, phase4, phase5, phase6, & phase7)
 │   ├── integration/                        # Tes integrasi SQLite & migrasi (database.test.js)
 │   └── unit/                               # Unit test per domain (agent, channels, config, documents, media, memory, telemetry, utils, web, workers)
+│       ├── agent/system-tools.test.js
+│       ├── agent/waha-phase7.test.js
 │       ├── channels/app-visualizer.test.js
 │       ├── telemetry/pipeline-events.test.js
 │       └── utils/model-pricing.test.js
@@ -196,30 +205,36 @@ bubu-ai/
 ## 7. Perintah Operasional & Pengujian
 
 ```bash
-# 1. Backup SQLite + storage sebelum update
+# 1. Jalankan agent lokal (start / dev) & cek katalog model Sumopod
+npm start
+npm run dev
+npm run models
+
+# 2. Backup SQLite + storage sebelum update
 npm run backup
 
-# 2. Jalankan cek sintaks seluruh JS/CJS + semua test suite (unit, integration, contract)
+# 3. Jalankan cek sintaks seluruh JS/CJS + semua test suite (unit, integration, contract)
 npm run check
 
-# 3. Jalankan suite tes spesifik
+# 4. Jalankan suite tes spesifik
 npm run test:unit
 npm run test:integration
 npm run test:contracts
 
-# 4. Typecheck, build, & deploy frontend Observatorium 3D (waha.andresptr.site)
+# 5. Typecheck, build, & deploy frontend Observatorium 3D (waha.andresptr.site)
 cd web && npx tsc --noEmit && npm run build
 bash scripts/deploy-web.sh
 
-# 5. Jalankan gate regresi Phase 1–6 di VPS
+# 6. Jalankan gate regresi Phase 1–7 di VPS
 npm run test:phase1
 npm run test:phase2
 npm run test:phase3
 npm run test:phase4
 npm run test:phase5
 npm run test:phase6
+npm run test:phase7
 
-# 6. Restart layanan melalui PM2 & cek kesehatan
+# 7. Restart layanan melalui PM2 & cek kesehatan
 pm2 restart bubu
 curl -s http://127.0.0.1:3088/health
 curl -s http://127.0.0.1:3088/ready

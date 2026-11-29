@@ -444,3 +444,35 @@ test('quoted media preloads into attachmentEvidence, degrades cleanly on 404, DM
   assert.deepEqual(aprMsgs.map((m) => m.role), ['user', 'assistant']);
   assert.equal(aprMsgs[0].content, '/approve apr-123');
 });
+
+test('MessageProcessor skips captureFromTurn when memoryMutated is true and supports async post-turn capture with flushBackgroundTasks', async () => {
+  const f = makeFixture();
+  f.processor.agent = {
+    run: async () => ({ taskId: 'mut-task-1', text: 'Sudah saya catat.', memoryMutated: true })
+  };
+  await f.processor.process({
+    event: 'message',
+    payload: { id: 'mut-evt-1', from: OWNER, author: OWNER, body: 'Tolong ingat saya suka kopi' }
+  });
+  assert.equal(f.calls.memoryEvents.length, 1);
+  assert.equal(f.calls.memoryCapture.length, 0);
+
+  let releaseCapture;
+  let captureCompleted = false;
+  const g = makeFixture();
+  g.processor.config = { ...g.processor.config, agent: { ...g.processor.config.agent, asyncMemoryCapture: true } };
+  g.processor.memoryService.captureFromTurn = async () => {
+    await new Promise((resolve) => { releaseCapture = resolve; });
+    captureCompleted = true;
+    return { captured: 0, skipped: false };
+  };
+
+  await g.processor.process({
+    event: 'message',
+    payload: { id: 'async-evt-1', from: OWNER, author: OWNER, body: 'Catatan penting baru' }
+  });
+  assert.equal(captureCompleted, false);
+  releaseCapture();
+  await g.processor.flushBackgroundTasks(2000);
+  assert.equal(captureCompleted, true);
+});

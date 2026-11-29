@@ -41,7 +41,10 @@ const { WahaSessionMonitor } = require('./src/channels/waha/session-monitor');
 
 const tools = createWahaTools({ waha: {}, responseHandler: {}, approvalManager: {} });
 assert.equal(tools.length, 14, `Expected 14 WAHA tools, found ${tools.length}`);
-assert.equal(APPROVED_TOOLS.size, 5, `Expected 5 approved tools, found ${APPROVED_TOOLS.size}`);
+assert.ok(APPROVED_TOOLS.size >= 5, `Expected at least 5 approved tools, found ${APPROVED_TOOLS.size}`);
+for (const baseTool of ['send_whatsapp_message', 'send_whatsapp_file', 'send_whatsapp_poll', 'send_whatsapp_location', 'send_whatsapp_contact']) {
+  assert.equal(APPROVED_TOOLS.has(baseTool), true, `Missing Phase 4 approved tool ${baseTool}`);
+}
 assert.equal(typeof splitWhatsAppMessage, 'function');
 assert.equal(typeof WahaSessionMonitor.prototype.syncFromWaha, 'function');
 for (const m of [

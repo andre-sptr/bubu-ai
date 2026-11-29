@@ -1,3 +1,5 @@
+const { extractBareMessageId } = require('../../channels/waha/normalizer');
+
 const agentTaskRepository = {
   createTask(task) {
     this.db.prepare(`INSERT OR IGNORE INTO tasks(id,source_event_id,chat_id,requester_id,scope,status,request_text,created_at,updated_at)
@@ -109,6 +111,42 @@ const agentTaskRepository = {
     this.db.prepare(`INSERT INTO approvals(id,task_id,chat_id,requester_id,tool_name,arguments_json,status,expires_at,created_at,updated_at)
       VALUES(?,?,?,?,?,?,'pending',?,?,?)`).run(item.id, item.taskId || null, item.chatId, item.requesterId, item.toolName,
       JSON.stringify(item.arguments), item.expiresAt, new Date().toISOString(), new Date().toISOString());
+  },
+
+  setApprovalPromptMessageId(approvalId, promptMessageId) {
+    const id = String(approvalId || '').trim();
+    const msgId = String(promptMessageId || '').trim();
+    if (!id || !msgId) return false;
+    const now = new Date().toISOString();
+    return this.db.prepare(
+      'UPDATE approvals SET prompt_message_id=?, updated_at=? WHERE id=?'
+    ).run(msgId, now, id).changes > 0;
+  },
+
+  getPendingApprovalByPromptMessageId(chatId, messageId, bareMessageId = null) {
+    const cleanChatId = String(chatId || '').trim();
+    const cleanMsgId = String(messageId || '').trim();
+    if (!cleanChatId || !cleanMsgId) return null;
+    const bare = String(bareMessageId || extractBareMessageId(cleanMsgId) || '').trim();
+    const now = new Date().toISOString();
+    const rows = this.db.prepare(`
+      SELECT * FROM approvals
+      WHERE chat_id=? AND status='pending' AND expires_at>? AND prompt_message_id IS NOT NULL
+      ORDER BY created_at DESC
+      LIMIT 20
+    `).all(cleanChatId, now);
+    const matched = rows.find((row) => {
+      const stored = String(row.prompt_message_id || '').trim();
+      return stored === cleanMsgId || (bare && (stored === bare || extractBareMessageId(stored) === bare));
+    });
+    if (!matched) return null;
+    let args = {};
+    try {
+      args = JSON.parse(matched.arguments_json || '{}');
+    } catch {
+      args = {};
+    }
+    return { ...matched, arguments: args };
   },
 
   getApproval(id) {

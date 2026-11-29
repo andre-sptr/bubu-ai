@@ -311,4 +311,25 @@ test('DURABLE_SIGNAL captures natural Indonesian and English personal facts with
   assert.equal(DURABLE_SIGNAL.test('My name is Andre and I prefer Bahasa Indonesia'), true);
   assert.equal(DURABLE_SIGNAL.test('berapa cuaca hari ini'), false);
   assert.equal(DURABLE_SIGNAL.test('tolong bantu cek jam sekarang'), false);
+  assert.equal(DURABLE_SIGNAL.test('Berdasarkan proyek yang tadi aku cerita, buatkan 2 task'), false);
+  assert.equal(DURABLE_SIGNAL.test('Aku alergi kacang dan lagi ngerjain proyek migrasi'), true);
+});
+
+test('captureFromTurn skips interrogative group questions without calling provider', async () => {
+  let chatCalled = 0;
+  const service = new MemoryService({
+    db: { hasMemoryExtraction: () => false },
+    provider: { chat: async () => { chatCalled++; return {}; } },
+    router: { select: () => ({ tier: 'fast', model: 'fast-m' }) },
+    logger: { warn: () => {} }
+  });
+  const res = await service.captureFromTurn({
+    scope: 'group',
+    chatId: '123@g.us',
+    userText: 'Guys, proyek pribadinya owner apa ya?',
+    assistantText: 'Maaf, saya tidak bisa membagikan informasi pribadi di grup.',
+    sourceEventId: 'grp-q-1'
+  });
+  assert.deepEqual(res, { captured: 0, skipped: true });
+  assert.equal(chatCalled, 0);
 });

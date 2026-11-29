@@ -541,3 +541,115 @@ test('Stage 3: POST /webhook persists poll.vote events, ignores malformed votes,
     1
   );
 });
+
+test('Phase 7: POST /webhook syncs message.edited, message.revoked, event.response, enqueues actionable reactions/calls, and triggers session evaluation', async (t) => {
+  const { classifyEventPriority } = require('../../../src/app');
+  const enqueued = [];
+  const edits = [];
+  const revokes = [];
+  const rsvps = [];
+  const evalCalls = [];
+  const monitor = new WahaSessionMonitor({ session: 'default' });
+  monitor.rememberOwnerLid('232701@lid');
+  monitor.evaluateHealthAndRecover = async (opts) => {
+    evalCalls.push(opts);
+    return { action: 'healthy' };
+  };
+  const db = {
+    db: { prepare: () => ({ get: () => ({ 1: 1 }) }) },
+    enqueueEvent: (item) => { enqueued.push(item); return true; },
+    applyMessageEdit: (arg) => { edits.push(arg); return { updatedMessages: 1, updatedPassive: 0 }; },
+    applyMessageRevoke: (arg) => { revokes.push(arg); return { redactedMessages: 1, redactedPassive: 1 }; },
+    recordWhatsappEventRsvp: (arg) => { rsvps.push(arg); return true; }
+  };
+
+  let app = buildApp({
+    config: {
+      ownerJid: '628111@c.us',
+      waha: { webhookToken: 'top-secret', webhookHeader: 'x-webhook-token', autoRejectCalls: true }
+    },
+    db,
+    sessionMonitor: monitor,
+    waha: { id: 'fake-waha' },
+    logger: { level: 'silent', info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, trace: () => {}, fatal: () => {}, child: function () { return this; } }
+  });
+  t.after(() => app.close());
+
+  const editRes = await app.inject({
+    method: 'POST', url: '/webhook', headers: { 'x-webhook-token': 'top-secret' },
+    payload: {
+      event: 'message.edited',
+      payload: { from: '232701@lid', editedMessageId: 'M10', body: 'Sudah diperbaiki' }
+    }
+  });
+  assert.deepEqual(editRes.json(), { accepted: true, event: 'message.edited', updated: true });
+  assert.equal(edits[0].chatId, '628111@c.us');
+
+  const revRes = await app.inject({
+    method: 'POST', url: '/webhook', headers: { 'x-webhook-token': 'top-secret' },
+    payload: {
+      event: 'message.revoked',
+      payload: { from: '120363@g.us', revokedMessageId: 'M11' }
+    }
+  });
+  assert.deepEqual(revRes.json(), { accepted: true, event: 'message.revoked', redacted: true });
+  assert.equal(revokes[0].chatId, '120363@g.us');
+
+  const rsvpRes = await app.inject({
+    method: 'POST', url: '/webhook', headers: { 'x-webhook-token': 'top-secret' },
+    payload: {
+      event: 'event.response',
+      payload: {
+        from: '6282@s.whatsapp.net',
+        eventCreationKey: { id: 'true_120363@g.us_EV1' },
+        eventResponse: { response: 'GOING', extraGuestCount: 1 }
+      }
+    }
+  });
+  assert.deepEqual(rsvpRes.json(), {
+    accepted: true, event: 'event.response', recorded: true, eventMessageId: 'true_120363@g.us_EV1'
+  });
+  assert.equal(rsvps[0].responderId, '6282@c.us');
+
+  // Actionable reaction queued, unsupported emoji ignored
+  const reactOk = await app.inject({
+    method: 'POST', url: '/webhook', headers: { 'x-webhook-token': 'top-secret' },
+    payload: {
+      event: 'message.reaction',
+      payload: { id: 'react-1', from: '232701@lid', reaction: { text: '✅', messageId: 'true_628111@c.us_P1' } }
+    }
+  });
+  assert.deepEqual(reactOk.json(), { accepted: true, event: 'message.reaction', queued: true, duplicate: false });
+  assert.equal(enqueued[0].priority, 1);
+  assert.equal(enqueued[0].chatId, '628111@c.us');
+
+  const reactOther = await app.inject({
+    method: 'POST', url: '/webhook', headers: { 'x-webhook-token': 'top-secret' },
+    payload: {
+      event: 'message.reaction',
+      payload: { id: 'react-2', from: '628111@c.us', reaction: { text: '😂', messageId: 'true_628111@c.us_P1' } }
+    }
+  });
+  assert.deepEqual(reactOther.json(), { accepted: true, ignored: true, eventType: 'message.reaction' });
+
+  // Call queued when autoRejectCalls=true
+  const callRes = await app.inject({
+    method: 'POST', url: '/webhook', headers: { 'x-webhook-token': 'top-secret' },
+    payload: { event: 'call.received', payload: { id: 'C1', from: '6285@c.us', isVideo: false, isGroup: false } }
+  });
+  assert.deepEqual(callRes.json(), { accepted: true, event: 'call.received', queued: true, duplicate: false });
+  assert.equal(enqueued[1].priority, 1);
+
+  // session.status triggers async evaluation
+  await app.inject({
+    method: 'POST', url: '/webhook', headers: { 'x-webhook-token': 'top-secret' },
+    payload: { event: 'session.status', payload: { name: 'default', status: 'FAILED' } }
+  });
+  assert.equal(evalCalls.length, 1);
+  assert.equal(evalCalls[0].waha.id, 'fake-waha');
+
+  assert.equal(
+    classifyEventPriority({ chatId: '628111@c.us', senderId: '628111@c.us', text: '/events' }, '628111@c.us'),
+    1
+  );
+});

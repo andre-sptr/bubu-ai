@@ -1275,7 +1275,7 @@ test('Stage 2: Schema v14 Float32 BLOB migration, LRU vector cache, Unicode 2-ch
 test('Stage 3: Migration v15 supports passive group ring buffer, poll tallying with isolation, recurring reminders, briefing data, and detailed approvals', () => {
   const f = fixture();
   try {
-    assert.equal(MIGRATIONS[MIGRATIONS.length - 1].version, 15);
+    assert.equal(MIGRATIONS.some((m) => m.version === 15), true);
 
     // 1. Group passive buffer ring cap + dedup + pruning
     for (let i = 1; i <= 7; i++) {
@@ -1380,5 +1380,118 @@ test('Stage 3: Migration v15 supports passive group ring buffer, poll tallying w
     const detailed = f.db.listPendingApprovalsDetailed('owner@c.us');
     assert.equal(detailed.length, 1);
     assert.equal(detailed[0].arguments.targetId, '62899@c.us');
+  } finally { f.close(); }
+});
+
+test('Phase 7: Migration v16 adds multi-chunk message IDs, reaction-approval mapping, edit/revoke sync, bare poll matching, and calendar event RSVPs', () => {
+  const Database = require('better-sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bubu-v16-upgrade-'));
+  try {
+    const dbPath = path.join(dir, 'v16-upgrade.sqlite');
+    const rawDb = new Database(dbPath);
+    rawDb.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, scope TEXT NOT NULL, role TEXT NOT NULL, sender_id TEXT, content TEXT NOT NULL, event_id TEXT, wa_message_id TEXT, created_at TEXT NOT NULL);
+      CREATE TABLE approvals (id TEXT PRIMARY KEY, task_id TEXT, chat_id TEXT NOT NULL, requester_id TEXT NOT NULL, tool_name TEXT NOT NULL, arguments_json TEXT NOT NULL, status TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, execution_error TEXT);
+    `);
+    for (let v = 1; v <= 15; v++) {
+      rawDb.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)').run(v, '2026-01-01T00:00:00.000Z');
+    }
+    rawDb.close();
+
+    const upgraded = new DatabaseStore(dbPath);
+    try {
+      const msgCols = new Set(upgraded.db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+      assert.equal(msgCols.has('wa_message_ids_json'), true);
+      const appCols = new Set(upgraded.db.prepare('PRAGMA table_info(approvals)').all().map((c) => c.name));
+      assert.equal(appCols.has('prompt_message_id'), true);
+      assert.ok(upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='whatsapp_events'").get());
+      assert.ok(upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='whatsapp_event_rsvps'").get());
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  const f = fixture();
+  try {
+    assert.equal(MIGRATIONS.some((m) => m.version === 16), true);
+
+    // Multi-chunk waMessageIds + bare ID matching + edit/revoke across messages and passive group buffer
+    f.db.addMessage({
+      chatId: '123@g.us', scope: 'group', role: 'user', senderId: '6282@c.us',
+      content: 'Teks awal user', eventId: 'evt-u-16', waMessageId: 'false_123@g.us_USERBARE_6282@lid'
+    });
+    f.db.addMessage({
+      chatId: '123@g.us', scope: 'group', role: 'assistant',
+      content: 'Chunk 1\nChunk 2', eventId: 'evt-u-16',
+      waMessageId: 'true_123@g.us_BOTA',
+      waMessageIds: ['true_123@g.us_BOTA', 'true_123@g.us_BOTB']
+    });
+    assert.equal(f.db.isBotOutboundMessage('123@g.us', 'BOTB'), true);
+    assert.equal(f.db.isBotOutboundMessage('123@g.us', 'USERBARE'), false);
+    assert.equal(f.db.getRecentBotMessages('123@g.us', 'group', 5).length, 1);
+    assert.equal(f.db.findMessageByWaId('123@g.us', 'USERBARE').content, 'Teks awal user');
+
+    f.db.addGroupPassiveMessage({
+      chatId: '123@g.us', senderId: 'Budi (6282@lid)', messageId: 'false_123@g.us_PASSIVE1_6282@lid', content: 'Draft awal'
+    });
+    assert.equal(f.db.findRecentSenderName('123@g.us', '6282@lid'), 'Budi');
+
+    const editRes = f.db.applyMessageEdit({
+      chatId: '123@g.us', messageId: 'PASSIVE1', newContent: 'Draft revisi'
+    });
+    assert.equal(editRes.updatedPassive, 1);
+    assert.equal(f.db.getGroupPassiveMessages('123@g.us', 5)[0].content, 'Draft revisi');
+
+    const revokeRes = f.db.applyMessageRevoke({
+      chatId: '123@g.us', messageId: 'USERBARE'
+    });
+    assert.equal(revokeRes.redactedMessages, 1);
+    assert.equal(f.db.findMessageByWaId('123@g.us', 'USERBARE').content, '[Pesan dihapus pengirim]');
+
+    // Approval prompt_message_id mapping
+    f.db.createApproval({
+      id: 'ap-react-1', chatId: 'owner@c.us', requesterId: 'owner@c.us',
+      toolName: 'send_whatsapp_message', arguments: { targetId: '6289@c.us', message: 'Hi' },
+      expiresAt: new Date(Date.now() + 60000).toISOString()
+    });
+    assert.equal(f.db.setApprovalPromptMessageId('ap-react-1', 'true_owner@c.us_PROMPT1'), true);
+    assert.equal(f.db.getPendingApprovalByPromptMessageId('owner@c.us', 'PROMPT1').id, 'ap-react-1');
+
+    // Bare poll ID matching against serialized poll_message_id
+    f.db.savePoll({
+      pollMessageId: 'true_123@g.us_POLLBARE7',
+      chatId: '123@g.us', scope: 'group', question: 'Makan?', options: ['A', 'B']
+    });
+    f.db.recordPollVote({ pollMessageId: 'POLLBARE7', voterId: '6282@c.us', selectedOptions: ['A'] });
+    const pollRes = f.db.getPollResults({ pollMessageId: 'true_123@g.us_POLLBARE7', chatId: '123@g.us', scope: 'group' });
+    assert.equal(pollRes.totalVoters, 1);
+
+    // Calendar events & RSVPs with group isolation
+    f.db.saveWhatsappEvent({
+      eventMessageId: 'true_123@g.us_EVTBARE9',
+      chatId: '123@g.us', scope: 'group', name: 'Rapat Sprint',
+      startTime: 1800000000, locationName: 'Zoom', extraGuestsAllowed: true
+    });
+    f.db.recordWhatsappEventRsvp({
+      eventMessageId: 'EVTBARE9', chatId: '123@g.us',
+      responderId: '6282@c.us', response: 'GOING', extraGuestCount: 1
+    });
+    f.db.recordWhatsappEventRsvp({
+      eventMessageId: 'true_123@g.us_EVTBARE9', chatId: '123@g.us',
+      responderId: '6283@c.us', response: 'MAYBE', extraGuestCount: 0
+    });
+    const evRes = f.db.getWhatsappEventRsvps({ eventMessageId: 'EVTBARE9', chatId: '123@g.us', scope: 'group' });
+    assert.equal(evRes.found, true);
+    assert.equal(evRes.summary.going, 1);
+    assert.equal(evRes.summary.maybe, 1);
+    assert.equal(evRes.summary.totalExtraGuests, 1);
+    assert.equal(f.db.listWhatsappEvents({ chatId: '123@g.us', scope: 'group' }).length, 1);
+    assert.equal(
+      f.db.getWhatsappEventRsvps({ eventMessageId: 'true_123@g.us_EVTBARE9', chatId: 'other@g.us', scope: 'group' }).reason,
+      'cross_chat_forbidden'
+    );
   } finally { f.close(); }
 });

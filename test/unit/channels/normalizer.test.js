@@ -1,6 +1,18 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeIncoming, normalizeSessionStatus, normalizePollVote } = require('../../../src/channels/waha/normalizer');
+const {
+  normalizeIncoming,
+  normalizeSessionStatus,
+  normalizePollVote,
+  parseSerializedMessageId,
+  extractBareMessageId,
+  parseVcard,
+  normalizeReactionEvent,
+  normalizeEditedEvent,
+  normalizeRevokedEvent,
+  normalizeEventResponse,
+  normalizeCallEvent
+} = require('../../../src/channels/waha/normalizer');
 const { normalizeJid } = require('../../../src/config/env');
 
 test('normalizes DM WAHA payload', () => {
@@ -519,4 +531,229 @@ test('normalizePollVote extracts session, pollMessageId, normalized voterId, and
   assert.equal(normalizePollVote({ event: 'message', payload: { id: 'm1' } }), null);
   assert.equal(normalizePollVote({ event: 'poll.vote.failed', payload: { poll: { id: 'p1' } } }), null);
   assert.equal(normalizePollVote({ event: 'poll.vote', payload: { vote: { from: '6281@c.us' } } }), null);
+});
+
+test('Phase 7: parseSerializedMessageId, extractBareMessageId, and parseVcard handle 3-part and 4-part GOWS IDs and vCards', () => {
+  const threePart = parseSerializedMessageId('true_6281@s.whatsapp.net_3EB0ABC');
+  assert.deepEqual(threePart, {
+    serialized: 'true_6281@s.whatsapp.net_3EB0ABC',
+    fromMe: true,
+    chatId: '6281@c.us',
+    bareId: '3EB0ABC',
+    participant: ''
+  });
+
+  const fourPart = parseSerializedMessageId('false_120363999@g.us_ACDEAD_232701932:0@lid');
+  assert.deepEqual(fourPart, {
+    serialized: 'false_120363999@g.us_ACDEAD_232701932:0@lid',
+    fromMe: false,
+    chatId: '120363999@g.us',
+    bareId: 'ACDEAD',
+    participant: '232701932@lid'
+  });
+
+  assert.equal(extractBareMessageId('false_120363999@g.us_ACDEAD_232701932@lid'), 'ACDEAD');
+  assert.equal(extractBareMessageId('RAW_ID_99'), 'RAW_ID_99');
+
+  const card = parseVcard([
+    'BEGIN:VCARD',
+    'VERSION:3.0',
+    'FN:Budi Santoso',
+    'ORG:PT Bubu Tech;Engineering',
+    'TEL;type=CELL;waid=628123456789:+62 812-3456-789',
+    'END:VCARD'
+  ].join('\n'));
+  assert.deepEqual(card, {
+    displayName: 'Budi Santoso',
+    phoneNumbers: ['+62 812-3456-789'],
+    organization: 'PT Bubu Tech, Engineering'
+  });
+});
+
+test('Phase 7: normalizeIncoming extracts location, contact vCards, pollCreation, and eventCreation safely', () => {
+  const locMsg = normalizeIncoming({
+    event: 'message',
+    payload: {
+      id: 'loc-in-1',
+      from: '6281@c.us',
+      _data: {
+        Message: {
+          locationMessage: {
+            degreesLatitude: -6.175392,
+            degreesLongitude: 106.827153,
+            name: 'Monas',
+            address: 'Jakarta Pusat',
+            jpegThumbnail: 'SECRET_BINARY_THUMB'
+          }
+        }
+      }
+    }
+  });
+  assert.equal(locMsg.hasLocation, true);
+  assert.deepEqual(locMsg.location, {
+    latitude: -6.175392,
+    longitude: 106.827153,
+    name: 'Monas',
+    address: 'Jakarta Pusat',
+    isLive: false
+  });
+  assert.equal(JSON.stringify(locMsg.location).includes('SECRET_BINARY_THUMB'), false);
+
+  const contactMsg = normalizeIncoming({
+    event: 'message',
+    payload: {
+      id: 'vcard-in-1',
+      from: '6281@c.us',
+      _data: {
+        Message: {
+          contactMessage: {
+            displayName: 'Andi',
+            vcard: 'BEGIN:VCARD\nFN:Andi Wijaya\nTEL:+62855112233\nEND:VCARD'
+          }
+        }
+      }
+    }
+  });
+  assert.equal(contactMsg.hasContacts, true);
+  assert.deepEqual(contactMsg.contacts, [{
+    displayName: 'Andi Wijaya',
+    phoneNumbers: ['+62855112233']
+  }]);
+
+  const pollMsg = normalizeIncoming({
+    event: 'message',
+    payload: {
+      id: 'poll-in-1',
+      from: '120363@g.us',
+      author: '6281@c.us',
+      _data: {
+        Message: {
+          pollCreationMessageV3: {
+            name: 'Pilih jadwal?',
+            options: [{ optionName: 'Senin' }, { optionName: 'Selasa' }],
+            selectableOptionsCount: 2
+          }
+        }
+      }
+    }
+  });
+  assert.equal(pollMsg.isPollCreation, true);
+  assert.deepEqual(pollMsg.pollCreation, {
+    name: 'Pilih jadwal?',
+    options: ['Senin', 'Selasa'],
+    selectableOptionsCount: 2,
+    multipleAnswers: true
+  });
+
+  const eventMsg = normalizeIncoming({
+    event: 'message',
+    payload: {
+      id: 'ev-in-1',
+      from: '120363@g.us',
+      author: '6281@c.us',
+      _data: {
+        Message: {
+          eventMessage: {
+            name: 'Townhall',
+            description: 'Q4 sync',
+            startTime: 1800000000,
+            location: { name: 'Google Meet' },
+            extraGuestsAllowed: true
+          }
+        }
+      }
+    }
+  });
+  assert.equal(eventMsg.isEventCreation, true);
+  assert.deepEqual(eventMsg.eventCreation, {
+    name: 'Townhall',
+    description: 'Q4 sync',
+    startTime: 1800000000,
+    locationName: 'Google Meet',
+    extraGuestsAllowed: true
+  });
+});
+
+test('Phase 7: webhook normalizers validate message.reaction, message.edited, message.revoked, event.response, and call.received', () => {
+  const react = normalizeReactionEvent({
+    event: 'message.reaction',
+    session: 'Bubu',
+    payload: {
+      id: 'r1',
+      from: '6281@c.us',
+      reaction: { text: '✅', messageId: 'true_6281@c.us_PROMPT1' }
+    }
+  });
+  assert.deepEqual(react, {
+    session: 'Bubu',
+    eventId: 'r1',
+    chatId: '6281@c.us',
+    senderId: '6281@c.us',
+    fromMe: false,
+    targetMessageId: 'true_6281@c.us_PROMPT1',
+    bareTargetMessageId: 'PROMPT1',
+    emoji: '✅',
+    timestamp: null
+  });
+  assert.equal(normalizeReactionEvent({ event: 'message.reaction', payload: { id: 'missing-react' } }), null);
+
+  const edited = normalizeEditedEvent({
+    event: 'message.edited',
+    payload: {
+      id: 'false_120363@g.us_EDIT1_6282@lid',
+      from: '120363@g.us',
+      editedMessageId: 'ORIG99',
+      body: 'Teks diperbaiki'
+    }
+  });
+  assert.equal(edited.chatId, '120363@g.us');
+  assert.equal(edited.editedMessageId, 'ORIG99');
+  assert.equal(edited.newBody, 'Teks diperbaiki');
+  assert.equal(normalizeEditedEvent({ event: 'message.edited', payload: { from: '6281@c.us', body: 'Ignored' } }), null);
+
+  const revoked = normalizeRevokedEvent({
+    event: 'message.revoked',
+    payload: {
+      from: '120363@g.us',
+      revokedMessageId: 'DEL88',
+      after: { id: 'false_120363@g.us_ACT1' }
+    }
+  });
+  assert.equal(revoked.chatId, '120363@g.us');
+  assert.equal(revoked.revokedMessageId, 'DEL88');
+  assert.equal(normalizeRevokedEvent({ event: 'message.revoked', payload: {} }), null);
+
+  const evResp = normalizeEventResponse({
+    event: 'event.response',
+    payload: {
+      from: '6282@s.whatsapp.net',
+      eventCreationKey: { id: 'true_120363@g.us_EV1' },
+      eventResponse: { response: 'going', extraGuestCount: 2 }
+    }
+  });
+  assert.deepEqual(evResp, {
+    session: 'default',
+    chatId: '120363@g.us',
+    responderId: '6282@c.us',
+    eventMessageId: 'true_120363@g.us_EV1',
+    bareEventMessageId: 'EV1',
+    response: 'GOING',
+    extraGuestCount: 2,
+    timestamp: null
+  });
+  assert.equal(normalizeEventResponse({ event: 'event.response', payload: {} }), null);
+
+  const call = normalizeCallEvent({
+    event: 'call.received',
+    payload: { id: 'CALL-1', from: '6283@s.whatsapp.net', isVideo: true, isGroup: false }
+  });
+  assert.deepEqual(call, {
+    session: 'default',
+    callId: 'CALL-1',
+    from: '6283@c.us',
+    isVideo: true,
+    isGroup: false,
+    timestamp: null
+  });
+  assert.equal(normalizeCallEvent({ event: 'call.received', payload: { from: '6283@c.us' } }), null);
 });

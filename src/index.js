@@ -115,7 +115,8 @@ async function main() {
       '*.headers["x-api-key"]',
       '*.apiKey',
       '*.webhookToken',
-      '*.webhookHmacSecret'
+      '*.webhookHmacSecret',
+      '*.alertWebhookSecret'
     ]
   });
   const db = new DatabaseStore(config.databasePath);
@@ -233,13 +234,26 @@ async function main() {
   });
   reminderWorker.start();
 
-  const sessionSyncTimer = setInterval(() => {
+  const sessionSyncTimer = setInterval(async () => {
     if (shuttingDown) return;
-    sessionMonitor.syncFromWaha(waha, { logger }).catch((err) => {
+    try {
+      await sessionMonitor.syncFromWaha(waha, { logger });
+      await sessionMonitor.evaluateHealthAndRecover?.({ waha, alertConfig: config.waha, logger });
+    } catch (err) {
       logger.warn({ error: err?.message }, 'Periodic WAHA session sync failed');
-    });
+    }
   }, 5 * 60 * 1000);
   sessionSyncTimer.unref?.();
+
+  const sessionHealthTimer = setInterval(() => {
+    if (shuttingDown) return;
+    if (sessionMonitor.isDegraded() || sessionMonitor.alertSentForIncident) {
+      sessionMonitor.evaluateHealthAndRecover?.({ waha, alertConfig: config.waha, logger }).catch((err) => {
+        logger.warn({ error: err?.message }, 'Periodic WAHA health evaluation failed');
+      });
+    }
+  }, 60 * 1000);
+  sessionHealthTimer.unref?.();
 
   const app = buildApp({
     config,
@@ -248,6 +262,7 @@ async function main() {
     worker,
     reminderWorker,
     sessionMonitor,
+    waha,
     pipelineEvents,
     isShuttingDown: () => shuttingDown
   });
@@ -264,6 +279,7 @@ async function main() {
     shuttingDown = true;
     logger.info({ signal }, 'Shutting down Bubu v2');
     clearInterval(sessionSyncTimer);
+    clearInterval(sessionHealthTimer);
     const forceExitTimer = setTimeout(() => {
       logger.error({ signal }, 'Forced exit after shutdown timeout');
       process.exit(1);
@@ -274,6 +290,7 @@ async function main() {
       await app.close();
       await reminderWorker.stop();
       await worker.stop();
+      await processor.flushBackgroundTasks?.(5000);
       provider.close?.();
       waha.close?.();
       db.close();

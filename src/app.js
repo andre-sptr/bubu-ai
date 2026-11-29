@@ -3,10 +3,33 @@ const Fastify = require('fastify');
 const helmet = require('@fastify/helmet');
 const { version } = require('../package.json');
 const { normalizeJid } = require('./config/env');
-const { normalizeIncoming, normalizeSessionStatus, normalizePollVote } = require('./channels/waha/normalizer');
+const {
+  normalizeIncoming,
+  normalizeSessionStatus,
+  normalizePollVote,
+  normalizeReactionEvent,
+  normalizeEditedEvent,
+  normalizeRevokedEvent,
+  normalizeEventResponse,
+  normalizeCallEvent
+} = require('./channels/waha/normalizer');
+const { classifyReactionAction } = require('./agent/reaction-handler');
 const { eventKey } = require('./agent/message-processor');
 
-const OWNER_PRIORITY_COMMANDS = new Set(['/approve', '/deny', '/approvals', '/polls', '/status', '/queue']);
+const OWNER_PRIORITY_COMMANDS = new Set(['/approve', '/deny', '/approvals', '/polls', '/events', '/status', '/queue']);
+
+function resolveCanonicalChatId(rawChatId, config = null, sessionMonitor = null) {
+  const normalized = normalizeJid(rawChatId || '');
+  if (!normalized) return '';
+  const ownerJid = normalizeJid(config?.ownerJid || '');
+  const ownerLid = normalizeJid(
+    typeof sessionMonitor?.getOwnerLid === 'function' ? sessionMonitor.getOwnerLid() : ''
+  );
+  if (ownerJid && ownerLid && normalized === ownerLid) {
+    return ownerJid;
+  }
+  return normalized;
+}
 
 function classifyEventPriority(message, ownerJid = '', ownerLid = '') {
   const chatId = normalizeJid(message?.chatId || '');
@@ -60,7 +83,7 @@ function verifyHmacSha512({ rawBody, secret, signatureHeader, algorithmHeader })
   return crypto.timingSafeEqual(Buffer.from(hexSignature, 'hex'), Buffer.from(expectedHex, 'hex'));
 }
 
-function buildApp({ config, db, logger, worker = null, reminderWorker = null, sessionMonitor = null, isShuttingDown = null, pipelineEvents = null }) {
+function buildApp({ config, db, logger, worker = null, reminderWorker = null, sessionMonitor = null, waha = null, isShuttingDown = null, pipelineEvents = null }) {
   const app = Fastify({
     loggerInstance: logger,
     bodyLimit: 2 * 1024 * 1024,
@@ -200,6 +223,15 @@ function buildApp({ config, db, logger, worker = null, reminderWorker = null, se
               })()
             : { session: statusEvent.session, status: statusEvent.status, healthy: statusEvent.status === 'WORKING' }
         });
+        if (sessionMonitor && typeof sessionMonitor.evaluateHealthAndRecover === 'function') {
+          void sessionMonitor.evaluateHealthAndRecover({
+            waha,
+            alertConfig: config?.waha,
+            logger
+          }).catch((err) => {
+            logger?.warn?.({ error: err?.message }, 'Session health evaluation failed');
+          });
+        }
         reply.code(200);
         return { accepted: true, event: 'session.status', status: statusEvent.status };
       }
@@ -223,6 +255,125 @@ function buildApp({ config, db, logger, worker = null, reminderWorker = null, se
           recorded,
           pollMessageId: vote.pollMessageId
         };
+      }
+
+      if (explicitEvent === 'message.edited') {
+        const edited = normalizeEditedEvent(rawBody);
+        if (!edited || !edited.editedMessageId || !edited.newBody) {
+          reply.code(200);
+          return { accepted: true, ignored: true, eventType: 'message.edited' };
+        }
+        let updated = false;
+        try {
+          const canonicalChatId = resolveCanonicalChatId(edited.chatId, config, sessionMonitor);
+          const res = db.applyMessageEdit?.({
+            chatId: canonicalChatId,
+            messageId: edited.editedMessageId,
+            bareMessageId: edited.bareEditedMessageId,
+            newContent: edited.newBody
+          });
+          updated = Boolean((res?.updatedMessages || 0) + (res?.updatedPassive || 0) > 0);
+        } catch (err) {
+          logger?.warn?.({ error: err?.message, editedMessageId: edited.editedMessageId }, 'Failed to sync edited message');
+        }
+        reply.code(200);
+        return { accepted: true, event: 'message.edited', updated };
+      }
+
+      if (explicitEvent === 'message.revoked') {
+        const revoked = normalizeRevokedEvent(rawBody);
+        if (!revoked || !revoked.revokedMessageId) {
+          reply.code(200);
+          return { accepted: true, ignored: true, eventType: 'message.revoked' };
+        }
+        let redacted = false;
+        try {
+          const canonicalChatId = resolveCanonicalChatId(revoked.chatId, config, sessionMonitor);
+          const res = db.applyMessageRevoke?.({
+            chatId: canonicalChatId,
+            messageId: revoked.revokedMessageId,
+            bareMessageId: revoked.bareRevokedMessageId
+          });
+          redacted = Boolean((res?.redactedMessages || 0) + (res?.redactedPassive || 0) > 0);
+        } catch (err) {
+          logger?.warn?.({ error: err?.message, revokedMessageId: revoked.revokedMessageId }, 'Failed to redact revoked message');
+        }
+        reply.code(200);
+        return { accepted: true, event: 'message.revoked', redacted };
+      }
+
+      if (explicitEvent === 'event.response') {
+        const evResp = normalizeEventResponse(rawBody);
+        if (!evResp || !evResp.eventMessageId || !evResp.responderId) {
+          reply.code(200);
+          return { accepted: true, ignored: true, eventType: 'event.response' };
+        }
+        let recorded = false;
+        try {
+          const canonicalChatId = resolveCanonicalChatId(evResp.chatId, config, sessionMonitor);
+          recorded = Boolean(db.recordWhatsappEventRsvp?.({
+            eventMessageId: evResp.eventMessageId,
+            bareEventMessageId: evResp.bareEventMessageId,
+            chatId: canonicalChatId,
+            responderId: evResp.responderId,
+            response: evResp.response,
+            extraGuestCount: evResp.extraGuestCount
+          }));
+        } catch (err) {
+          logger?.warn?.({ error: err?.message, eventMessageId: evResp.eventMessageId }, 'Failed to persist WhatsApp event RSVP');
+        }
+        reply.code(200);
+        return {
+          accepted: true,
+          event: 'event.response',
+          recorded,
+          eventMessageId: evResp.eventMessageId
+        };
+      }
+
+      if (explicitEvent === 'message.reaction') {
+        const reaction = normalizeReactionEvent(rawBody);
+        const action = reaction ? classifyReactionAction(reaction.emoji) : null;
+        if (!reaction || reaction.fromMe || !action) {
+          reply.code(200);
+          return { accepted: true, ignored: true, eventType: 'message.reaction' };
+        }
+        const canonicalChatId = resolveCanonicalChatId(reaction.chatId, config, sessionMonitor);
+        const canonicalSenderId = resolveCanonicalChatId(reaction.senderId || canonicalChatId, config, sessionMonitor);
+        const reactionKey = crypto.createHash('sha256')
+          .update(`reaction|${canonicalChatId}|${canonicalSenderId}|${reaction.targetMessageId}|${reaction.emoji}|${reaction.eventId || reaction.timestamp || ''}`)
+          .digest('hex');
+        const priority = canonicalChatId.endsWith('@g.us') ? 4 : 1;
+        const inserted = db.enqueueEvent({
+          eventId: reactionKey,
+          chatId: canonicalChatId,
+          senderId: canonicalSenderId,
+          payload: rawBody,
+          priority
+        });
+        reply.code(200);
+        return { accepted: true, event: 'message.reaction', queued: true, duplicate: !inserted };
+      }
+
+      if (explicitEvent === 'call.received') {
+        const call = normalizeCallEvent(rawBody);
+        if (!call || config?.waha?.autoRejectCalls !== true) {
+          reply.code(200);
+          return { accepted: true, ignored: true, eventType: 'call.received' };
+        }
+        const canonicalCaller = resolveCanonicalChatId(call.from, config, sessionMonitor);
+        const callKey = crypto.createHash('sha256')
+          .update(`call|${canonicalCaller}|${call.callId}`)
+          .digest('hex');
+        const inserted = db.enqueueEvent({
+          eventId: callKey,
+          chatId: canonicalCaller,
+          senderId: canonicalCaller,
+          payload: rawBody,
+          priority: 1
+        });
+        reply.code(200);
+        return { accepted: true, event: 'call.received', queued: true, duplicate: !inserted };
       }
 
       if (explicitEvent && explicitEvent !== 'message') {

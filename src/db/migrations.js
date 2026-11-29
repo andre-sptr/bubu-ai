@@ -334,6 +334,10 @@ const MIGRATIONS = [
   {
     version: 15,
     sql: ''
+  },
+  {
+    version: 16,
+    sql: ''
   }
 ];
 

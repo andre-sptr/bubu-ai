@@ -10,6 +10,7 @@
 - Unit tests: `npm run test:unit`
 - Integration tests: `npm run test:integration`
 - Contract tests: `npm run test:contracts`
+- Phase regression gates (Phase 1–7): `npm run test:phase1` .. `npm run test:phase7`
 - Frontend 3D visualizer typecheck & build: `cd web && npx tsc --noEmit && npm run build`
 - Frontend static deploy (`waha.andresptr.site`): `bash scripts/deploy-web.sh`
 

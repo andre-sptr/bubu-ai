@@ -9,26 +9,34 @@ const APPROVED_TOOLS = new Set([
   'send_whatsapp_file',
   'send_whatsapp_poll',
   'send_whatsapp_location',
-  'send_whatsapp_contact'
+  'send_whatsapp_contact',
+  'send_whatsapp_event'
 ]);
 
 function formatApprovalPrompt({ id, toolName, args = {}, ttlMs = null }) {
   const expiryNote = ttlMs ? `\nBerlaku ${Math.ceil(ttlMs / 60000)} menit.` : '';
+  const confirmHint = `Balas /approve ${id} untuk mengirim atau /deny ${id} untuk membatalkan (atau reaksi ✅ / ❌ pada pesan ini).${expiryNote}`;
   if (toolName === 'send_whatsapp_file') {
-    return `*Konfirmasi pengiriman file Bubu*\n\nTujuan: ${args.targetId}\nFile: ${args.filename}\nKeterangan: ${args.caption || '-'}\n\nBalas /approve ${id} untuk mengirim atau /deny ${id} untuk membatalkan.${expiryNote}`;
+    return `*Konfirmasi pengiriman file Bubu*\n\nTujuan: ${args.targetId}\nFile: ${args.filename}\nKeterangan: ${args.caption || '-'}\n\n${confirmHint}`;
   }
   if (toolName === 'send_whatsapp_poll') {
     const question = args.question ?? args.name ?? '';
     const optionsList = Array.isArray(args.options) ? args.options.join(', ') : '';
-    return `*Konfirmasi pengiriman polling Bubu*\n\nTujuan: ${args.targetId}\nPertanyaan: ${question}\nOpsi: ${optionsList}\n\nBalas /approve ${id} untuk mengirim atau /deny ${id} untuk membatalkan.${expiryNote}`;
+    return `*Konfirmasi pengiriman polling Bubu*\n\nTujuan: ${args.targetId}\nPertanyaan: ${question}\nOpsi: ${optionsList}\n\n${confirmHint}`;
   }
   if (toolName === 'send_whatsapp_location') {
-    return `*Konfirmasi pengiriman lokasi Bubu*\n\nTujuan: ${args.targetId}\nKoordinat: ${args.latitude}, ${args.longitude}\nLabel: ${args.title || '-'}\n\nBalas /approve ${id} untuk mengirim atau /deny ${id} untuk membatalkan.${expiryNote}`;
+    return `*Konfirmasi pengiriman lokasi Bubu*\n\nTujuan: ${args.targetId}\nKoordinat: ${args.latitude}, ${args.longitude}\nLabel: ${args.title || '-'}\n\n${confirmHint}`;
   }
   if (toolName === 'send_whatsapp_contact') {
-    return `*Konfirmasi pengiriman kontak Bubu*\n\nTujuan: ${args.targetId}\nNama: ${args.fullName}\nTelepon: ${args.phoneNumber}${args.organization ? `\nOrganisasi: ${args.organization}` : ''}\n\nBalas /approve ${id} untuk mengirim atau /deny ${id} untuk membatalkan.${expiryNote}`;
+    return `*Konfirmasi pengiriman kontak Bubu*\n\nTujuan: ${args.targetId}\nNama: ${args.fullName}\nTelepon: ${args.phoneNumber}${args.organization ? `\nOrganisasi: ${args.organization}` : ''}\n\n${confirmHint}`;
   }
-  return `*Konfirmasi tindakan Bubu*\n\nTujuan: ${args.targetId}\nPesan:\n${args.message}\n\nBalas /approve ${id} untuk mengirim atau /deny ${id} untuk membatalkan.${expiryNote}`;
+  if (toolName === 'send_whatsapp_event') {
+    const startLabel = args.startTimeIso || (Number.isFinite(Number(args.startTime))
+      ? new Date(Number(args.startTime) * 1000).toISOString()
+      : '-');
+    return `*Konfirmasi pengiriman acara Bubu*\n\nTujuan: ${args.targetId}\nAcara: ${args.name}\nWaktu: ${startLabel}${args.locationName ? `\nLokasi: ${args.locationName}` : ''}${args.description ? `\nDeskripsi: ${args.description}` : ''}\n\n${confirmHint}`;
+  }
+  return `*Konfirmasi tindakan Bubu*\n\nTujuan: ${args.targetId}\nPesan:\n${args.message}\n\n${confirmHint}`;
 }
 
 class ApprovalManager {
@@ -69,6 +77,7 @@ class ApprovalManager {
     let pollPayload = null;
     let locationPayload = null;
     let contactPayload = null;
+    let eventPayload = null;
 
     if (item.tool_name === 'send_whatsapp_file') {
       const filePath = String(item.arguments?.filePath || '').trim();
@@ -146,6 +155,30 @@ class ApprovalManager {
         },
         options: item.arguments?.replyTo ? { replyTo: item.arguments.replyTo } : {}
       };
+    } else if (item.tool_name === 'send_whatsapp_event') {
+      const eventName = String(item.arguments?.name || '').trim();
+      const rawStart = item.arguments?.startTime;
+      const startSec = typeof rawStart === 'number'
+        ? Math.trunc(rawStart)
+        : (typeof rawStart === 'string' && rawStart.trim() ? Math.trunc(Date.parse(rawStart) / 1000) : NaN);
+      const rawEnd = item.arguments?.endTime;
+      const endSec = rawEnd === null || rawEnd === undefined || rawEnd === ''
+        ? null
+        : (typeof rawEnd === 'number' ? Math.trunc(rawEnd) : Math.trunc(Date.parse(rawEnd) / 1000));
+      if (!eventName || !Number.isFinite(startSec) || startSec <= 0 ||
+          (endSec !== null && (!Number.isFinite(endSec) || endSec <= startSec))) {
+        this.db.finishApproval(id, 'failed', 'Approved event requires name and valid startTime');
+        return { ok: false, reason: 'invalid_arguments' };
+      }
+      eventPayload = {
+        name: eventName,
+        description: item.arguments?.description ? String(item.arguments.description).trim() : '',
+        startTime: startSec,
+        endTime: endSec,
+        locationName: item.arguments?.locationName ? String(item.arguments.locationName).trim() : '',
+        extraGuestsAllowed: Boolean(item.arguments?.extraGuestsAllowed),
+        ...(item.arguments?.replyTo ? { replyTo: item.arguments.replyTo } : {})
+      };
     } else if (!String(item.arguments?.message || '').trim()) {
       this.db.finishApproval(id, 'failed', 'Approved message is empty');
       return { ok: false, reason: 'invalid_arguments' };
@@ -177,6 +210,25 @@ class ApprovalManager {
         await this.responseHandler.sendLocation(targetId, locationPayload);
       } else if (item.tool_name === 'send_whatsapp_contact') {
         await this.responseHandler.sendContactVcard(targetId, [contactPayload.contact], contactPayload.options);
+      } else if (item.tool_name === 'send_whatsapp_event') {
+        const eventReceipt = await this.responseHandler.sendEvent(targetId, eventPayload);
+        if (eventReceipt?.messageId && typeof this.db?.saveWhatsappEvent === 'function') {
+          try {
+            this.db.saveWhatsappEvent({
+              eventMessageId: eventReceipt.messageId,
+              chatId: targetId,
+              scope: targetId.endsWith('@g.us') ? 'group' : 'personal',
+              name: eventPayload.name,
+              description: eventPayload.description,
+              startTime: eventPayload.startTime,
+              endTime: eventPayload.endTime,
+              locationName: eventPayload.locationName,
+              extraGuestsAllowed: Boolean(eventPayload.extraGuestsAllowed)
+            });
+          } catch {
+            // Non-fatal metadata persistence after approved send succeeds.
+          }
+        }
       } else {
         const sendOpts = {};
         if (item.arguments?.replyTo) sendOpts.replyTo = item.arguments.replyTo;

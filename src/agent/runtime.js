@@ -9,6 +9,14 @@ const {
   buildAgentMessages
 } = require('./prompt-builder');
 
+const MEMORY_MUTATION_TOOLS = new Set([
+  'remember_fact',
+  'save_note',
+  'create_project',
+  'update_memory',
+  'forget_memory'
+]);
+
 function isTransientProviderError(error) {
   if (!error) return false;
   const msg = String(error.message || '');
@@ -72,7 +80,7 @@ class AgentRuntime {
     this.pipelineEvents = pipelineEvents;
   }
 
-  async run({ text, chatId, requesterId, scope, history = [], memories = [], projects = [], captionContext = null, voiceInstruction = null, attachmentEvidence = null, quoteContext = null, passiveGroupMessages = [], sourceEventId = null, incomingMessageId = null }) {
+  async run({ text, chatId, requesterId, scope, history = [], memories = [], projects = [], captionContext = null, voiceInstruction = null, attachmentEvidence = null, quoteContext = null, passiveGroupMessages = [], recentBotMessages = [], locationContext = null, contactCardsContext = null, sourceEventId = null, incomingMessageId = null }) {
     const taskId = stableTaskId(sourceEventId, text);
     const runId = String(sourceEventId || taskId).slice(0, 12);
     const existingTask = this.db.getTask(taskId);
@@ -90,6 +98,7 @@ class AgentRuntime {
       return {
         taskId, task: classifyTask(text), tier: existingTask.model_tier,
         text: pendingText,
+        ...(pending?.id ? { approvalId: pending.id } : {}),
         toolCalls: existingTask.tool_calls || 0, awaitingApproval: true, replayed: true
       };
     }
@@ -114,7 +123,7 @@ class AgentRuntime {
       this.db.queueTaskResponse(taskId, message);
       return {
         taskId, task: classifyTask(text), tier: existingTask?.model_tier,
-        text: message, awaitingApproval: true, replayed: true
+        text: message, approvalId: orphanedApproval.id, awaitingApproval: true, replayed: true
       };
     }
 
@@ -171,7 +180,7 @@ class AgentRuntime {
     const pendingApprovals = this.db.getPendingApprovalsForChat
       ? this.db.getPendingApprovalsForChat(chatId)
       : [];
-    const isGreetingFastPath = task === 'greeting' && !hasVisualImages && !attachmentEvidence && !quoteContext;
+    const isGreetingFastPath = task === 'greeting' && !hasVisualImages && !attachmentEvidence && !quoteContext && !locationContext && !(Array.isArray(contactCardsContext) && contactCardsContext.length > 0);
     const recentDocuments = !isGreetingFastPath && typeof this.db.listDocuments === 'function'
       ? (this.db.listDocuments({
           scope,
@@ -195,15 +204,19 @@ class AgentRuntime {
       projects,
       pendingApprovals,
       recentDocuments,
+      recentBotMessages,
       captionContext,
       voiceInstruction,
       attachmentMessage,
+      locationContext,
+      contactCardsContext,
       quoteContext,
       passiveGroupMessages,
       timezone: this.config?.appTimezone || 'Asia/Jakarta'
     });
 
     const enabledToolGroups = new Set();
+    let memoryMutated = false;
     const resolveRoundTools = (activeTask = task) => {
       if (typeof this.tools?.definitionsForContext === 'function') {
         return this.tools.definitionsForContext(scope, {
@@ -213,6 +226,9 @@ class AgentRuntime {
           hasAttachment: Boolean(attachmentEvidence),
           hasRecentDocuments: recentDocuments.length > 0,
           hasQuote: Boolean(quoteContext?.present),
+          hasQuotedDocument: Boolean(quoteContext?.referencedDocument || (quoteContext?.hasMedia && quoteContext?.type === 'document')),
+          hasLocation: Boolean(locationContext),
+          hasContacts: Boolean(Array.isArray(contactCardsContext) && contactCardsContext.length > 0),
           hasPendingApprovals: pendingApprovals.length > 0,
           enabledGroups: enabledToolGroups
         });
@@ -409,6 +425,9 @@ class AgentRuntime {
 
     const recordToolOutcome = ({ call, stepNo, outcome, completionModel }) => {
       const { name, toolKey, durationMs, result, isSchemaError, earlyReturn } = outcome;
+      if (!earlyReturn && !result?.error && !result?.pendingApproval && MEMORY_MUTATION_TOOLS.has(name)) {
+        memoryMutated = true;
+      }
       if (earlyReturn?.type === 'uncertain') {
         this.db.updateTask(taskId, {
           status: 'uncertain',
@@ -426,6 +445,7 @@ class AgentRuntime {
           toolCalls: calls,
           uncertain: true,
           memoryToolsAvailable,
+          ...(memoryMutated ? { memoryMutated: true } : {}),
           ...(escalatedFromTier ? { escalatedFromTier } : {})
         };
       }
@@ -491,6 +511,7 @@ class AgentRuntime {
           toolCalls: calls,
           toolValidationLoop: true,
           memoryToolsAvailable,
+          ...(memoryMutated ? { memoryMutated: true } : {}),
           ...(escalatedFromTier ? { escalatedFromTier } : {})
         };
       }
@@ -508,9 +529,11 @@ class AgentRuntime {
           tier: selected.tier,
           model: completionModel,
           text: message,
+          ...(result.approvalId ? { approvalId: result.approvalId } : {}),
           toolCalls: calls,
           awaitingApproval: true,
           memoryToolsAvailable,
+          ...(memoryMutated ? { memoryMutated: true } : {}),
           ...(escalatedFromTier ? { escalatedFromTier } : {})
         };
       }
@@ -689,6 +712,7 @@ class AgentRuntime {
             text: answer,
             toolCalls: calls,
             memoryToolsAvailable,
+            ...(memoryMutated ? { memoryMutated: true } : {}),
             ...(escalatedFromTier ? { escalatedFromTier } : {})
           };
         }
@@ -714,6 +738,7 @@ class AgentRuntime {
               toolCalls: calls - 1,
               toolLimitReached: true,
               memoryToolsAvailable,
+              ...(memoryMutated ? { memoryMutated: true } : {}),
               ...(escalatedFromTier ? { escalatedFromTier } : {})
             };
           }
@@ -847,6 +872,7 @@ class AgentRuntime {
         toolCalls: calls,
         finalizedAfterRoundLimit: true,
         memoryToolsAvailable,
+        ...(memoryMutated ? { memoryMutated: true } : {}),
         ...(escalatedFromTier ? { escalatedFromTier } : {})
       };
     } catch (error) {
