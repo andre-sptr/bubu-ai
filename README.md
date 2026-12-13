@@ -16,7 +16,7 @@ Rebuild bersih (tanpa kode atau data Bubu v1) untuk asisten AI WhatsApp hybrid (
 | **Phase 5** | Advanced Agent & Memory Lifecycle (Task 5.1–5.8) | **Kode & Unit Test Selesai** | Siklus hidup memori (12 memory tools), migrasi v11, budget prompt JSON-aman, eskalasi tier dinamis, & perintah `/memory` |
 | **Phase 6** | Queue Redesign & End-to-End Hardening (Task 6.1–6.8) | **Kode & Unit Test Selesai** | Antrean prioritas + FIFO per-chat, konkurensi multi-slot terbatas, `/queue`, retensi & cleanup temp, backup terverifikasi `integrity_check`, PDF token/table wrapping, & normalisasi XLSX |
 | **Phase 7** | WAHA Advanced Tools, Events & Reactions | **WIP / Kode & Tes Lokal** | 22 tools WAHA (termasuk `discovery-tools.js` & `event-tools.js`), `reaction-handler.js`, 8 event webhook aktif, migrasi v16 (9 repository), `/events`, & `test:phase7` |
-| **Observatorium 3D & Model** | 3D Pipeline Visualizer (`waha.andresptr.site`) & Routing Model | **Aktif di Produksi** | Telemetri SSE `/api/visualizer/*` tersanitasi, kantor futuristik 3D + padang rumput (`Three.js`), kontrol simulasi 1-baris, serta routing default `fast: gemini/gemini-3.5-flash-lite`, `balanced/coding/reasoning/summary: deepseek-v4-pro`, `vision: deepseek-flash` |
+| **Observatorium 3D & Model** | 3D Pipeline Visualizer (`waha.andresptr.id`) & Routing Model | **Aktif di Produksi** | Telemetri SSE `/api/visualizer/*` tersanitasi, kantor futuristik 3D + padang rumput (`Three.js`), kontrol simulasi 1-baris, serta routing default `fast: gemini/gemini-3.5-flash-lite`, `balanced/coding/reasoning/summary: deepseek-v4-pro`, `vision: deepseek-flash` |
 
 ---
 
@@ -29,7 +29,7 @@ Informasi lingkungan produksi target:
 | **Direktori Proyek** | `/opt/apps/bubu-ai` | Dikelola dengan PM2 (`ecosystem.config.cjs`, proses `bubu`, `max_memory_restart: 1G`). |
 | **Kapasitas Server** | **2 vCPU**, **7,5 GiB RAM**, Ubuntu `24.04.5 LTS` | Dijalankan bersama `1Panel + OpenResty`; dilindungi single-concurrency guard (`audioBusy` & `videoBusy`) pada `MediaIntelligenceService` dan `maxConcurrentJobs = 1` (dapat dikonfigurasi via `AGENT_MAX_CONCURRENT_JOBS` dengan serialisasi FIFO per chat). |
 | **Runtime Node.js** | **Node.js v26.13.1** (`engines: >=22.0.0`) | `better-sqlite3` v12+ menyediakan prebuilt binary tanpa kompilasi C++ lokal. |
-| **Endpoint Layanan** | `http://127.0.0.1:3088` (`/webhook`, `/health`, `/ready`, `/api/visualizer/*`) | Readiness memverifikasi SQLite & worker. Bridge webhook internal Docker-to-host di `10.3.14.216:3089` (ACL `172.19/20.0.0/16`); frontend publik `https://waha.andresptr.site` hanya mem-proxy `/api/visualizer/snapshot` & `/api/visualizer/stream` (tanpa `/webhook`). |
+| **Endpoint Layanan** | `http://127.0.0.1:3088` (`/webhook`, `/health`, `/ready`, `/api/visualizer/*`) | Readiness memverifikasi SQLite & worker. Bridge webhook internal Docker-to-host di `10.3.14.216:3089` (ACL `172.19/20.0.0/16`); frontend publik `https://waha.andresptr.id` hanya mem-proxy `/api/visualizer/snapshot` & `/api/visualizer/stream` (tanpa `/webhook`). |
 | **Database** | SQLite (`./data/bubu.sqlite`), **Schema Version 16** | Mode WAL + Foreign Keys aktif; backup online terverifikasi `PRAGMA integrity_check` & rotasi retensi melalui `npm run backup` (cron harian `03:00`). |
 | **Storage Dokumen & Media** | `./storage` (`./storage/inbound`, `./storage/generated`) | Berada di luar public web root (`mode 0700`); file media masuk & direktori kerja sementara dihapus otomatis di blok `finally`. |
 | **WAHA Gateway** | **WAHA 2026.10.1 · CORE · GOWS · WORKING** | 8 event webhook aktif: `message`, `session.status`, `poll.vote`, `message.edited`, `message.revoked`, `event.response`, `message.reaction`, dan `call.received`. Mendukung unduhan media lokal, pengiriman teks/file/gambar/video/event/pin, `sendVoice`, serta presence (`sendSeen`, `startTyping`, `stopTyping`). |
@@ -130,12 +130,12 @@ Sumopod (`https://ai.sumopod.com/v1`) adalah satu-satunya provider LLM dan embed
 - **Pengerasan Backup Produksi (`scripts/backup.js`):** `runBackup` memvalidasi keberadaan DB sumber, menolak jalur `backupDir` dan `storageDir` yang identik atau bersarang satu sama lain, membuka DB dengan `{ readonly: true, fileMustExist: true, timeout: 10000 }`, menulis ke `.tmp`, memverifikasi `PRAGMA integrity_check === 'ok'`, mengatur izin `0o600`, melakukan rename atomik, menyalin `storageDir`, dan memutar cadangan lama melalui `pruneOldBackups(backupDir, keepCount)`.
 - **Pembungkusan Token Panjang PDF & Normalisasi Sel XLSX/CSV (`src/documents/generators/pdf-generator.js`, `src/documents/document-service.js`):** `splitOversizedToken` dan `wrapTextToWidth` memastikan tidak ada baris/URL yang melebihi batas lebar, dan tabel Markdown `buildPdf14Buffer` membungkus sel hingga 4 baris dengan tinggi baris dinamis (`Math.max(20, maxCellLines * 11 + 8)`). Ekstraksi spreadsheet menormalisasi `richText`, `Date` (ISO), `error`, hasil formula, baris baru (`\r?\n`), dan karakter pipa (`|` → `│`) agar kolom `spreadsheet-analyzer.js` tetap presisi.
 
-### G. Observatorium Pipeline 3D Real-Time & Telemetri SSE (`waha.andresptr.site`)
+### G. Observatorium Pipeline 3D Real-Time & Telemetri SSE (`waha.andresptr.id`)
 - **Telemetri Read-Only & Sanitasi Privasi (`src/telemetry/pipeline-events.js`, `src/app.js`, `src/db/repositories/telemetry.repository.js`):** `PipelineEventBus` mengelola ring buffer bounded dan menyiarkan event live terstruktur ke `GET /api/visualizer/snapshot` dan `GET /api/visualizer/stream` (SSE). Seluruh payload disanitasi ketat: identitas chat dianonimkan menjadi `DM-xxxx` / `GRP-xxxx` tanpa teks WhatsApp mentah, JID/nomor telepon, argumen tool, atau estimasi biaya, serta mendukung pembatasan klien SSE (`VISUALIZER_MAX_SSE_CLIENTS`) dan token opsional (`VISUALIZER_ACCESS_TOKEN`).
-- **Observatorium 3D Kantor Futuristik & Padang Rumput (`web/`, `scripts/deploy-web.sh`, `deploy/`):** Aplikasi React + TypeScript + Vite + Three.js yang di-deploy ke `https://waha.andresptr.site`:
+- **Observatorium 3D Kantor Futuristik & Padang Rumput (`web/`, `scripts/deploy-web.sh`, `deploy/`):** Aplikasi React + TypeScript + Vite + Three.js yang di-deploy ke `https://waha.andresptr.id`:
   - *Arsitektur Eksterior & Ruang:* Paviliun futuristik dua tingkat dengan teras batu, dua kolam pantul depan, jembatan masuk berundak, kanopi kaca portal samping, dinding tirai kaca panorama di fasad belakang, mahkota atap logam dengan 9 rusuk eksoskeleton C-frame dan panel surya, serta padang rumput berbukit 3D (`web/src/scene/meadowEnvironment.ts`) lengkap dengan rumput instanced, pepohonan, semak, dan batu alam.
   - *Zoning 8 Ruangan & Interior:* Lantai terzonasi per stasiun (lobby terrazzo, raised-access floor teknis, lab akustik, arsip kayu hangat, dan Command Rotunda `Inti AI`), koridor jalur fiber-optic berlapis kaca, partisi kaca ber-celah kabel, konsol pembatas kantilever, lounge & huddle sayap kiri-kanan, serta dukungan tema Gelap/Terang.
-  - *Kontrol Interaktif & Aksesibilitas:* Mode `Live WhatsApp` (SSE) dan `Simulasi` 1-baris ringkas, preset kamera (`Ikuti`, `Panorama`, `Inti AI`), panel `Inspektor Pipeline` responsif, fallback WebGL 2D, dan favicon seragam dengan `andresptr.site`.
+  - *Kontrol Interaktif & Aksesibilitas:* Mode `Live WhatsApp` (SSE) dan `Simulasi` 1-baris ringkas, preset kamera (`Ikuti`, `Panorama`, `Inti AI`), panel `Inspektor Pipeline` responsif, fallback WebGL 2D, dan favicon seragam dengan `andresptr.id`.
 
 ### H. Fitur WAHA Lanjutan, Event, Reaksi, & Panggilan (Phase 7 — WIP)
 - **Migrasi Skema v16 & Repository Event (`src/db/migrations.js`, `src/db/database.js`, `src/db/repositories/event.repository.js`):** Menambahkan `messages.wa_message_ids_json`, `approvals.prompt_message_id`, tabel `whatsapp_events` dan `whatsapp_event_rsvps`, serta sinkronisasi polling dan event per workspace.
@@ -153,7 +153,7 @@ bubu-ai/
 ├── scripts/                                # Skrip operasional, build/deploy web, cek sintaks, & regresi otomatis
 │   ├── backup.js                           # Online backup SQLite terverifikasi integrity_check + rotasi storage
 │   ├── check-syntax.js                     # Pemeriksaan sintaks seluruh file JS/CJS
-│   ├── deploy-web.sh                       # Typecheck, build web/, & sync statis ke waha.andresptr.site
+│   ├── deploy-web.sh                       # Typecheck, build web/, & sync statis ke waha.andresptr.id
 │   ├── list-models.js                      # Cek katalog model Sumopod
 │   ├── phase1-regression.sh                # Gate regresi otomatis Phase 1
 │   ├── phase2-regression.sh                # Gate regresi otomatis Phase 2
@@ -190,7 +190,7 @@ bubu-ai/
 │       ├── telemetry/pipeline-events.test.js
 │       └── utils/model-pricing.test.js
 └── web/                                    # Frontend Observatorium Alur 3D (React + TypeScript + Vite + Three.js)
-    ├── public/                             # Aset favicon & apple-touch-icon (sinkron dengan andresptr.site)
+    ├── public/                             # Aset favicon & apple-touch-icon (sinkron dengan andresptr.id)
     └── src/
         ├── components/                     # TopBar, InspectorPanel, SimulationControls, StageStepper, WebGLFallback, Icons
         ├── data/                           # Definisi 8 stasiun (stages.ts) & skenario simulasi (simulations.ts)
@@ -221,7 +221,7 @@ npm run test:unit
 npm run test:integration
 npm run test:contracts
 
-# 5. Typecheck, build, & deploy frontend Observatorium 3D (waha.andresptr.site)
+# 5. Typecheck, build, & deploy frontend Observatorium 3D (waha.andresptr.id)
 cd web && npx tsc --noEmit && npm run build
 bash scripts/deploy-web.sh
 

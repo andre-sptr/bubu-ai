@@ -12,7 +12,7 @@
 - Contract tests: `npm run test:contracts`
 - Phase regression gates (Phase 1–7): `npm run test:phase1` .. `npm run test:phase7` (prefix `BUBU_REGRESSION_OFFLINE=1` inside sandbox/CI where `.env` and `/opt/*` host models are masked)
 - Frontend 3D visualizer typecheck & build: `cd web && npx tsc --noEmit && npm run build`
-- Frontend static deploy (`waha.andresptr.site`): `bash scripts/deploy-web.sh`
+- Frontend static deploy (`waha.andresptr.id`): `bash scripts/deploy-web.sh`
 
 ## Guardrails
 - Never echo, log, or commit `.env` or secret values.
