@@ -28,7 +28,7 @@ Informasi lingkungan produksi target:
 |---|---|---|
 | **Direktori Proyek** | `/opt/apps/bubu-ai` | Dikelola dengan PM2 (`ecosystem.config.cjs`, proses `bubu`, `max_memory_restart: 1G`). |
 | **Kapasitas Server** | **2 vCPU**, **7,5 GiB RAM**, Ubuntu `24.04.5 LTS` | Dijalankan bersama `1Panel + OpenResty`; dilindungi single-concurrency guard (`audioBusy` & `videoBusy`) pada `MediaIntelligenceService` dan `maxConcurrentJobs = 1` (dapat dikonfigurasi via `AGENT_MAX_CONCURRENT_JOBS` dengan serialisasi FIFO per chat). |
-| **Runtime Node.js** | **Node.js v26.13.1** (`engines: >=22.0.0`) | `better-sqlite3` v12+ menyediakan prebuilt binary tanpa kompilasi C++ lokal. |
+| **Runtime Node.js** | **Node.js 26.x** (`engines: >=22.0.0`) | `better-sqlite3` v12+ menyediakan prebuilt binary tanpa kompilasi C++ lokal. |
 | **Endpoint Layanan** | `http://127.0.0.1:3088` (`/webhook`, `/health`, `/ready`, `/api/visualizer/*`) | Readiness memverifikasi SQLite & worker. Bridge webhook internal Docker-to-host di `10.3.14.216:3089` (ACL `172.19/20.0.0/16`); frontend publik `https://waha.andresptr.id` hanya mem-proxy `/api/visualizer/snapshot` & `/api/visualizer/stream` (tanpa `/webhook`). |
 | **Database** | SQLite (`./data/bubu.sqlite`), **Schema Version 16** | Mode WAL + Foreign Keys aktif; backup online terverifikasi `PRAGMA integrity_check` & rotasi retensi melalui `npm run backup` (cron harian `03:00`). |
 | **Storage Dokumen & Media** | `./storage` (`./storage/inbound`, `./storage/generated`) | Berada di luar public web root (`mode 0700`); file media masuk & direktori kerja sementara dihapus otomatis di blok `finally`. |
@@ -222,7 +222,8 @@ npm run test:integration
 npm run test:contracts
 
 # 5. Typecheck, build, & deploy frontend Observatorium 3D (waha.andresptr.id)
-cd web && npx tsc --noEmit && npm run build
+(cd web && npm run build)
+# Jalankan dari root repo saat deploy disetujui. Skrip ini juga melakukan build.
 bash scripts/deploy-web.sh
 
 # 6. Jalankan gate regresi Phase 1–7 di VPS (atau mode sandbox/CI tanpa .env produksi)
