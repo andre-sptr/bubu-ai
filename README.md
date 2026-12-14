@@ -42,7 +42,7 @@ Informasi lingkungan produksi target:
 
 ## 3. Kebijakan Konfigurasi & Minimal `.env`
 
-Seluruh model AI, batas ukuran media, serta path binary/model lokal di VPS sudah memiliki **nilai default produksi langsung di [`src/config/env.js`](src/config/env.js)**. File `.env` di VPS dijaga tetap **minimal** (hanya berisi identitas, URL koneksi, dan kredensial rahasia):
+Lihat [konfigurasi aplikasi](src/config/env.js) untuk nilai bawaan model percakapan, batas media dan lokasi alat lokal. Nilai bawaan model embedding ditentukan di [layanan memori](src/memory/memory-service.js) dan [provider Sumopod](src/providers/sumopod.js). Contoh konfigurasi minimal berikut menggunakan nilai pengganti.
 
 ```dotenv
 NODE_ENV=production
